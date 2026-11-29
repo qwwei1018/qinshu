@@ -82,7 +82,7 @@ jobs:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "${RUNNER_TEMP}/qinshu-release.jks"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "${RUNNER_TEMP}/qinshu-release.jks"
             echo "KEYSTORE_PATH=${RUNNER_TEMP}/qinshu-release.jks" >> "$GITHUB_ENV"
           fi
 
@@ -112,6 +112,10 @@ jobs:
           APK_DST="dist-android/QinShu-IME-Android-${{ steps.meta.outputs.tag }}.apk"
           cp "$APK_SRC" "$APK_DST"
           sha256sum "$APK_DST" > "${APK_DST}.sha256"
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK_DST"
+          fi
           ls -lh dist-android/
 
       - name: Upload APK Artifact
