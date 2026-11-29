@@ -251,18 +251,18 @@ class KeyboardCanvasView(context: Context) : View(context) {
         keys.add(KeySpec("⌫", "", KeyAction.BACKSPACE, isFn = true, rect = RectF(bx, y3, bx + sideW, y3 + rowH)))
 
         val y4 = gap * 4 + rowH * 3
-        val weights = floatArrayOf(1.15f, 1.15f, 0.9f, 2.85f, 0.9f, 0.95f, 1.0f, 1.4f)
+        val weights = floatArrayOf(1.1f, 1.05f, 0.85f, 2.75f, 0.85f, 1.15f, 0.95f, 1.35f)
         val totalW = weights.sum()
         val avail = w - gap * (weights.size + 1)
         val commaCh = if (lang == LanguageMode.ZH) '，' else ','
         val periodCh = if (lang == LanguageMode.ZH) '。' else '.'
         val specs = listOf(
             KeySpec("123", "", KeyAction.SWITCH_NUM, isFn = true),
-            KeySpec(if (lang == LanguageMode.ZH) "中/En" else "En/中", "", KeyAction.SWITCH_LANG, isFn = true),
+            KeySpec("符号", "", KeyAction.SWITCH_SYMBOL, isFn = true),
             KeySpec(commaCh.toString(), "", KeyAction.CHAR, commaCh, isFn = true),
             KeySpec(if (lang == LanguageMode.ZH) "Qin书 拼音" else "English", "", KeyAction.SPACE),
             KeySpec(periodCh.toString(), "", KeyAction.CHAR, periodCh, isFn = true),
-            KeySpec("😊", "", KeyAction.SWITCH_EMOJI, isFn = true),
+            KeySpec(if (lang == LanguageMode.ZH) "中/En" else "En/中", "", KeyAction.SWITCH_LANG, isFn = true),
             KeySpec("9键", "", KeyAction.SWITCH_LAYOUT, isFn = true),
             KeySpec("换行", "", KeyAction.ENTER, isAccent = true),
         )
@@ -325,12 +325,20 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 )
             }
         }
-        keys.add(KeySpec("中/En", "", KeyAction.SWITCH_LANG, isFn = true, rect = RectF(midStartX, y4, midStartX + cellW * 0.85f, y4 + rowH)))
+        keys.add(KeySpec("符号", "", KeyAction.SWITCH_SYMBOL, isFn = true, rect = RectF(midStartX, y4, midStartX + cellW * 0.85f, y4 + rowH)))
         val spX = midStartX + cellW * 0.85f + gap
         val spW = midW - cellW * 1.7f - gap * 2
         keys.add(KeySpec("空格", "", KeyAction.SPACE, rect = RectF(spX, y4, spX + spW, y4 + rowH)))
         val emX = spX + spW + gap
-        keys.add(KeySpec("😊", "", KeyAction.SWITCH_EMOJI, isFn = true, rect = RectF(emX, y4, midStartX + midW, y4 + rowH)))
+        keys.add(
+            KeySpec(
+                if (lang == LanguageMode.ZH) "中/En" else "En/中",
+                "",
+                KeyAction.SWITCH_LANG,
+                isFn = true,
+                rect = RectF(emX, y4, midStartX + midW, y4 + rowH),
+            ),
+        )
 
         val rx = xOff + w - gap - rightColW
         keys.add(KeySpec("⌫", "", KeyAction.BACKSPACE, isFn = true, rect = RectF(rx, gap, rx + rightColW, gap + rowH)))

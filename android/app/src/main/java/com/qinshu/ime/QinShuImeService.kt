@@ -227,6 +227,18 @@ class QinShuImeService : InputMethodService() {
         releaseOverlayPanels()
     }
 
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        val root = rootLayout ?: return
+        if (root.height > 0 && !isFullscreenMode) {
+            val loc = IntArray(2)
+            root.getLocationInWindow(loc)
+            outInsets.contentTopInsets = loc[1]
+            outInsets.visibleTopInsets = loc[1]
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_CONTENT
+        }
+    }
+
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
