@@ -108,22 +108,72 @@ class PrefsManager(context: Context) {
         }.getOrDefault(OneHandedMode.OFF)
         set(value) = sp.edit().putString("one_handed", value.name).apply()
 
-    // WebDAV 双端词频同步配置（仅用户主动填写时才发起局域网/NAS 请求）
-    var webdavUrl: String
-        get() = sp.getString("webdav_url", "") ?: ""
-        set(value) = sp.edit().putString("webdav_url", value.trim()).apply()
+    // 局域网每日单次增量自动同步配置（零后台监听、零 WebDAV）
+    var lanSyncEnabled: Boolean
+        get() = sp.getBoolean("lan_sync_enabled", true)
+        set(value) = sp.edit().putBoolean("lan_sync_enabled", value).apply()
 
-    var webdavUser: String
-        get() = sp.getString("webdav_user", "") ?: ""
-        set(value) = sp.edit().putString("webdav_user", value.trim()).apply()
+    var lanSyncPin: String
+        get() = sp.getString("lan_sync_pin", "") ?: ""
+        set(value) = sp.edit().putString("lan_sync_pin", value.trim()).apply()
 
-    var webdavPass: String
-        get() = sp.getString("webdav_pass", "") ?: ""
-        set(value) = sp.edit().putString("webdav_pass", value).apply()
+    var lanPeerIp: String
+        get() = sp.getString("lan_peer_ip", "") ?: ""
+        set(value) = sp.edit().putString("lan_peer_ip", value.trim()).apply()
+
+    var lanPeerPort: Int
+        get() = sp.getInt("lan_peer_port", 47891).coerceIn(1, 65535)
+        set(value) = sp.edit().putInt("lan_peer_port", value.coerceIn(1, 65535)).apply()
+
+    var lanPeerId: String
+        get() = sp.getString("lan_peer_id", "") ?: ""
+        set(value) = sp.edit().putString("lan_peer_id", value.trim()).apply()
+
+    /** 成功连上电脑并完成检查/同步的日期（YYYY-MM-DD）：仅成功后才锁死全天 */
+    var lanLastSuccessDate: String
+        get() = sp.getString("lan_last_success_date", "") ?: ""
+        set(value) = sp.edit().putString("lan_last_success_date", value.trim()).apply()
+
+    /** 当日未找到电脑时的按网络退避状态（切 Wi-Fi 时 networkHandle 变化会自动重置） */
+    var lanMissDate: String
+        get() = sp.getString("lan_miss_date", "") ?: ""
+        set(value) = sp.edit().putString("lan_miss_date", value.trim()).apply()
+
+    var lanMissNetHandle: Long
+        get() = sp.getLong("lan_miss_net_handle", 0L)
+        set(value) = sp.edit().putLong("lan_miss_net_handle", value).apply()
+
+    var lanMissCount: Int
+        get() = sp.getInt("lan_miss_count", 0)
+        set(value) = sp.edit().putInt("lan_miss_count", value).apply()
+
+    var lanLastMissMs: Long
+        get() = sp.getLong("lan_last_miss_ms", 0L)
+        set(value) = sp.edit().putLong("lan_last_miss_ms", value).apply()
+
+    var lanLastSyncSummary: String
+        get() = sp.getString("lan_last_sync_summary", "尚未同步") ?: "尚未同步"
+        set(value) = sp.edit().putString("lan_last_sync_summary", value).apply()
+
+    var lanLastPulledSeq: Long
+        get() = sp.getLong("lan_last_pulled_seq", 0L)
+        set(value) = sp.edit().putLong("lan_last_pulled_seq", value).apply()
+
+    var lanLastPushedSeq: Long
+        get() = sp.getLong("lan_last_pushed_seq", 0L)
+        set(value) = sp.edit().putLong("lan_last_pushed_seq", value).apply()
 
     var lastSyncTimeMs: Long
-        get() = sp.getLong("webdav_last_sync", 0L)
-        set(value) = sp.edit().putLong("webdav_last_sync", value).apply()
+        get() = sp.getLong("lan_last_sync_ms", 0L)
+        set(value) = sp.edit().putLong("lan_last_sync_ms", value).apply()
+
+    fun getOrCreateDeviceId(): String {
+        val existing = sp.getString("lan_device_id", null)
+        if (!existing.isNullOrBlank()) return existing
+        val created = "and-" + java.util.UUID.randomUUID().toString().replace("-", "").take(12)
+        sp.edit().putString("lan_device_id", created).apply()
+        return created
+    }
 
     fun recordEmojiUse(emoji: String) {
         val key = "em_cnt_$emoji"

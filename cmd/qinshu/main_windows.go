@@ -12,6 +12,7 @@ import (
 	"qinshu/internal/config"
 	"qinshu/internal/dict"
 	"qinshu/internal/engine"
+	"qinshu/internal/lansync"
 	"qinshu/internal/win32"
 )
 
@@ -24,8 +25,16 @@ func main() {
 	debug.SetMemoryLimit(160 << 20)
 
 	baseDir := config.BaseDir()
+	userDataDir := config.UserDataDir(baseDir)
 	cfg := config.Load(baseDir)
-	dictionary := dict.NewWithUserDir(filepath.Join(baseDir, "data"), config.UserDataDir(baseDir))
+	dictionary := dict.NewWithUserDir(filepath.Join(baseDir, "data"), userDataDir)
+	defer dictionary.FlushUserDict()
+
+	// 启动局域网被动增量同步服务（不轮询、不主动广播，空闲 0% CPU 休眠等待手机端每日一次请求）
+	if lanSrv, err := lansync.Start(cfg, dictionary, userDataDir); err == nil && lanSrv != nil {
+		defer lanSrv.Close()
+	}
+
 	eng := engine.New(cfg, dictionary, baseDir)
 
 	if err := win32.RunApp(eng, baseDir, *tsfMode); err != nil {

@@ -75,6 +75,10 @@ type Dictionary struct {
 
 	saveTimer *time.Timer
 	saveDirty bool
+
+	syncLogPath string
+	syncSeq     int64
+	syncOps     []DeltaOp
 }
 
 // New 创建并加载词库实例（便携模式：内置词库与用户数据同目录）。
@@ -176,6 +180,7 @@ func (d *Dictionary) Reload() {
 	d.loadEnglish(filepath.Join(d.dataDir, "english.txt"))
 	d.loadPhrases(d.phrasesPath)
 	d.loadUserDict()
+	d.initSyncStoreLocked()
 
 	d.wubiKeys = make([]string, 0, len(d.wubiMap))
 	for k, list := range d.wubiMap {
@@ -347,6 +352,7 @@ func (d *Dictionary) AddPhrase(abbr, content string) error {
 	}
 	d.mu.Lock()
 	d.phraseMap[key] = append(d.phraseMap[key], val)
+	d.appendSyncOpLocked(DeltaOp{Kind: "phrase", Code: key, Word: val})
 	path := d.phrasesPath
 	dataDir := d.userDataDir
 	d.mu.Unlock()
@@ -587,6 +593,10 @@ func (d *Dictionary) FlushUserDict() {
 const (
 	defaultBoostDelta = 1200
 	maxUserFreqBonus  = 15000
+
+	// pinyinBaseBonus 拼音词条统一基准加分（与 QueryWubi 的 +1000 对齐），
+	// 仅用于跨输入法（五笔/拼音）同码竞争，不区分精确与模糊匹配。
+	pinyinBaseBonus = 800.0
 )
 
 // BoostWord 动态提升选词权重（异步防抖落盘，不阻塞键盘钩子）。
@@ -632,6 +642,13 @@ func (d *Dictionary) BoostWordBy(source, code, word string, delta int) {
 		next = maxUserFreqBonus
 	}
 	sec[ck][word] = next
+	d.appendSyncOpLocked(DeltaOp{
+		Kind:   "freq",
+		Source: source,
+		Code:   ck,
+		Word:   word,
+		Bonus:  next,
+	})
 	d.scheduleSaveUserDictLocked()
 }
 
@@ -946,7 +963,9 @@ func (d *Dictionary) composeSentenceLocked(syls []string, fuzzyEnabled bool, fuz
 				} else if span >= 4 {
 					spanBonus = 10000.0
 				}
-				sc := (float64(top.weight+userBonus) + spanBonus) * sv.Weight
+				// 跨度奖励不参与模糊权重衰减：否则整句 DP 会偏向「全精确低声调字拼凑」，
+				// 而不是「我是 / 南方」这类高频模糊词，导致 wosilanfangren 拼不出「我是南方人」。
+				sc := float64(top.weight+userBonus)*sv.Weight + spanBonus
 				if sc > bestW {
 					bestW = sc
 					bestWord = top.word
@@ -997,10 +1016,10 @@ func (d *Dictionary) QueryPinyin(rawCode string, fuzzyEnabled bool, fuzzyRules m
 			if runeLen >= 2 {
 				lenBonus = 250.0 * float64(runeLen-1)
 			}
-			score := (float64(e.weight) + float64(bonus) + lenBonus) * v.Weight
-			if !isFuzzy {
-				score += 800.0
-			}
+			// pinyinBaseBonus 与五笔 QueryWubi 的 +1000 基准对齐，保证混输模式下拼音候选可与五笔竞争；
+			// 关键点：该基准对精确与模糊变体一视同仁（不额外给精确匹配加分），
+			// 否则生僻精确字会全面压制高频模糊词（如 si 打不出「是」）。
+			score := (float64(e.weight)+float64(bonus)+lenBonus)*v.Weight + pinyinBaseBonus
 			if prev, ok := res[e.word]; !ok || score > prev.Score {
 				hint := ""
 				if showHint {
@@ -1062,48 +1081,31 @@ func (d *Dictionary) QueryPinyin(rawCode string, fuzzyEnabled bool, fuzzyRules m
 	}
 
 	if len(cleanKey) >= 2 && len(cleanKey) <= 6 {
-		jpMap := map[string]float64{cleanKey: 1.0}
-		if fuzzyEnabled {
-			for idx := 0; idx < len(cleanKey); idx++ {
-				ch := cleanKey[idx : idx+1]
-				for _, pair := range fuzzy.FuzzyInitialPairs {
-					if !fuzzyRules[pair.Rule] || len(pair.A) != 1 || len(pair.B) != 1 {
-						continue
-					}
-					if ch == pair.A {
-						nk := cleanKey[:idx] + pair.B + cleanKey[idx+1:]
-						if prev, ok := jpMap[nk]; !ok || 0.72 < prev {
-							jpMap[nk] = 0.72
-						}
-					} else if ch == pair.B {
-						nk := cleanKey[:idx] + pair.A + cleanKey[idx+1:]
-						if prev, ok := jpMap[nk]; !ok || 0.72 < prev {
-							jpMap[nk] = 0.72
-						}
-					}
-				}
+		// 简拼同步支持模糊音：l/n、f/h、r/l、k/g 等首字母不同的规则通过 ExpandInitials 展开
+		initVars := fuzzy.ExpandInitials(cleanKey, fuzzyEnabled, fuzzyRules, 8)
+		for _, iv := range initVars {
+			maxAdd := 6
+			if iv.Weight >= 0.99 {
+				maxAdd = 12
 			}
-		}
-		for jpKey, jpW := range jpMap {
-			entries := d.pinyinInitialsMap[jpKey]
-			maxAdd := len(entries)
-			if maxAdd > 30 {
-				maxAdd = 30
+			entries := d.pinyinInitialsMap[iv.FullKey]
+			if len(entries) < maxAdd {
+				maxAdd = len(entries)
 			}
-			jpBucket := d.userFreq["pinyin"][jpKey]
+			jpBucket := d.userFreq["pinyin"][iv.FullKey]
 			for _, e := range entries[:maxAdd] {
 				bonus := jpBucket[e.word]
 				fullKey := strings.ReplaceAll(e.syllables, "'", "")
-				if fullKey != "" && fullKey != jpKey {
+				if fullKey != "" && fullKey != iv.FullKey {
 					bonus += d.userFreq["pinyin"][fullKey][e.word]
 				}
-				score := float64(e.weight)*0.55*jpW + float64(bonus)*jpW
+				score := (float64(e.weight)*0.55 + float64(bonus)) * iv.Weight
 				if prev, ok := res[e.word]; !ok || score > prev.Score {
 					hint := ""
 					if showHint {
 						hint = d.getWubiHintLocked(e.word)
 					}
-					res[e.word] = Candidate{Text: e.word, Code: jpKey, Source: "pinyin", Score: score, Hint: hint}
+					res[e.word] = Candidate{Text: e.word, Code: iv.FullKey, Source: "pinyin", Score: score, Hint: hint}
 				}
 			}
 		}

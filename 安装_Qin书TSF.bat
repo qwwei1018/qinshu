@@ -67,6 +67,12 @@ powershell -NoProfile -Command ^
   "if (Test-Path '%INSTALL_DIR%\assets\qinshu.ico') { $s.IconLocation = '%INSTALL_DIR%\assets\qinshu.ico' };" ^
   "$s.Save()"
 
+echo [3.5/4] 配置局域网增量同步防火墙放行规则（仅专用网络 Private）...
+netsh advfirewall firewall delete rule name="QinShu-IME-LanSync-TCP" >nul 2>&1
+netsh advfirewall firewall delete rule name="QinShu-IME-LanSync-UDP" >nul 2>&1
+netsh advfirewall firewall add rule name="QinShu-IME-LanSync-TCP" dir=in action=allow protocol=TCP localport=47891 profile=private program="%INSTALL_DIR%\Qin书.exe" >nul 2>&1
+netsh advfirewall firewall add rule name="QinShu-IME-LanSync-UDP" dir=in action=allow protocol=UDP localport=47890 profile=private program="%INSTALL_DIR%\Qin书.exe" >nul 2>&1
+
 echo [4/4] 启动 Qin书 轻量 Go 后端服务...
 start "" /D "%INSTALL_DIR%" "%INSTALL_DIR%\Qin书.exe" --tsf
 

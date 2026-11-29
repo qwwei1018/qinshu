@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.util.LruCache
+import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -46,23 +47,76 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 bonus INTEGER NOT NULL DEFAULT 0,
                 last_used_ms INTEGER NOT NULL DEFAULT 0,
                 pinned INTEGER NOT NULL DEFAULT 0,
+                rev INTEGER NOT NULL DEFAULT 0,
+                deleted INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (source, code, word)
             )
             """.trimIndent(),
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_user_freq_lookup ON user_freq(source, code)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_user_freq_rev ON user_freq(rev)")
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS custom_phrases (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 abbr TEXT NOT NULL,
-                content TEXT NOT NULL
+                content TEXT NOT NULL,
+                rev INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                deleted INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS sync_meta (
+                k TEXT PRIMARY KEY,
+                v INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            runCatching { db.execSQL("ALTER TABLE user_freq ADD COLUMN rev INTEGER NOT NULL DEFAULT 0") }
+            runCatching { db.execSQL("ALTER TABLE user_freq ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0") }
+            runCatching { db.execSQL("CREATE INDEX IF NOT EXISTS idx_user_freq_rev ON user_freq(rev)") }
+            runCatching { db.execSQL("ALTER TABLE custom_phrases ADD COLUMN rev INTEGER NOT NULL DEFAULT 0") }
+            runCatching { db.execSQL("ALTER TABLE custom_phrases ADD COLUMN updated_at_ms INTEGER NOT NULL DEFAULT 0") }
+            runCatching { db.execSQL("ALTER TABLE custom_phrases ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0") }
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS sync_meta (
+                    k TEXT PRIMARY KEY,
+                    v INTEGER NOT NULL DEFAULT 0
+                )
+                """.trimIndent(),
+            )
+        }
+    }
+
+    private fun nextLocalSeq(db: SQLiteDatabase): Long {
+        var cur = 0L
+        db.rawQuery("SELECT v FROM sync_meta WHERE k='local_seq'", null).use { c ->
+            if (c.moveToFirst()) cur = c.getLong(0)
+        }
+        val next = cur + 1L
+        val cv = ContentValues().apply {
+            put("k", "local_seq")
+            put("v", next)
+        }
+        db.insertWithOnConflict("sync_meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        return next
+    }
+
+    fun getLocalSeq(): Long {
+        var cur = 0L
+        readableDatabase.rawQuery("SELECT v FROM sync_meta WHERE k='local_seq'", null).use { c ->
+            if (c.moveToFirst()) cur = c.getLong(0)
+        }
+        return cur
+    }
 
     fun trimCache() {
         cache.evictAll()
@@ -75,7 +129,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
         val list = ArrayList<FreqItem>()
         readableDatabase.rawQuery(
-            "SELECT word, bonus, last_used_ms, pinned FROM user_freq WHERE source=? AND code=? ORDER BY pinned DESC, bonus DESC LIMIT 20",
+            "SELECT word, bonus, last_used_ms, pinned FROM user_freq WHERE source=? AND code=? AND deleted=0 ORDER BY pinned DESC, bonus DESC LIMIT 20",
             arrayOf(source, ck),
         ).use { c ->
             while (c.moveToNext()) {
@@ -132,6 +186,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     fun pinWord(source: String, code: String, word: String, pinned: Boolean) {
         val ck = code.lowercase().trim()
         val db = writableDatabase
+        val rev = nextLocalSeq(db)
         val cv = ContentValues().apply {
             put("source", source)
             put("code", ck)
@@ -139,6 +194,8 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             put("bonus", if (pinned) 8000 else 0)
             put("last_used_ms", System.currentTimeMillis())
             put("pinned", if (pinned) 1 else 0)
+            put("rev", rev)
+            put("deleted", 0)
         }
         db.insertWithOnConflict("user_freq", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         cache.remove("$source:$ck")
@@ -146,7 +203,19 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     fun deleteUserWord(source: String, code: String, word: String) {
         val ck = code.lowercase().trim()
-        writableDatabase.delete("user_freq", "source=? AND code=? AND word=?", arrayOf(source, ck, word))
+        val db = writableDatabase
+        val rev = nextLocalSeq(db)
+        val cv = ContentValues().apply {
+            put("source", source)
+            put("code", ck)
+            put("word", word)
+            put("bonus", 0)
+            put("last_used_ms", System.currentTimeMillis())
+            put("pinned", 0)
+            put("rev", rev)
+            put("deleted", 1)
+        }
+        db.insertWithOnConflict("user_freq", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         cache.remove("$source:$ck")
     }
 
@@ -156,7 +225,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         var curBonus = 0
         var curPinned = 0
         db.rawQuery(
-            "SELECT bonus, pinned FROM user_freq WHERE source=? AND code=? AND word=?",
+            "SELECT bonus, pinned FROM user_freq WHERE source=? AND code=? AND word=? AND deleted=0",
             arrayOf(source, ck, word),
         ).use { c ->
             if (c.moveToFirst()) {
@@ -165,6 +234,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             }
         }
         val next = (curBonus + delta).coerceAtMost(MAX_USER_BONUS)
+        val rev = nextLocalSeq(db)
         val cv = ContentValues().apply {
             put("source", source)
             put("code", ck)
@@ -172,9 +242,221 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             put("bonus", next)
             put("last_used_ms", now)
             put("pinned", curPinned)
+            put("rev", rev)
+            put("deleted", 0)
         }
         db.insertWithOnConflict("user_freq", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         cache.remove("$source:$ck")
+    }
+
+    // =========================================================================
+    // 局域网双向增量导出与 CRDT 合并（与桌面端 internal/dict/sync_delta.go 对齐）
+    // =========================================================================
+
+    fun exportDeltaOps(sinceSeq: Long): JSONArray {
+        val arr = JSONArray()
+        readableDatabase.rawQuery(
+            "SELECT source, code, word, bonus, last_used_ms, pinned, deleted, rev FROM user_freq WHERE rev > ? ORDER BY rev ASC",
+            arrayOf(sinceSeq.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                arr.put(
+                    JSONObject().apply {
+                        put("seq", c.getLong(7))
+                        put("kind", "freq")
+                        put("source", c.getString(0))
+                        put("code", c.getString(1))
+                        put("word", c.getString(2))
+                        put("bonus", c.getInt(3))
+                        put("updated_at_ms", c.getLong(4))
+                        put("pinned", c.getInt(5) != 0)
+                        put("deleted", c.getInt(6) != 0)
+                    },
+                )
+            }
+        }
+        readableDatabase.rawQuery(
+            "SELECT abbr, content, updated_at_ms, deleted, rev FROM custom_phrases WHERE rev > ? ORDER BY rev ASC",
+            arrayOf(sinceSeq.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                arr.put(
+                    JSONObject().apply {
+                        put("seq", c.getLong(4))
+                        put("kind", "phrase")
+                        put("code", c.getString(0))
+                        put("word", c.getString(1))
+                        put("updated_at_ms", c.getLong(2))
+                        put("deleted", c.getInt(3) != 0)
+                    },
+                )
+            }
+        }
+        return arr
+    }
+
+    fun exportFullSnapshotOps(): JSONArray {
+        val arr = JSONArray()
+        readableDatabase.rawQuery(
+            "SELECT source, code, word, bonus, last_used_ms, pinned FROM user_freq WHERE deleted=0",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                arr.put(
+                    JSONObject().apply {
+                        put("kind", "freq")
+                        put("source", c.getString(0))
+                        put("code", c.getString(1))
+                        put("word", c.getString(2))
+                        put("bonus", c.getInt(3))
+                        put("updated_at_ms", c.getLong(4))
+                        put("pinned", c.getInt(5) != 0)
+                        put("deleted", false)
+                    },
+                )
+            }
+        }
+        readableDatabase.rawQuery(
+            "SELECT abbr, content, updated_at_ms FROM custom_phrases WHERE deleted=0",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                arr.put(
+                    JSONObject().apply {
+                        put("kind", "phrase")
+                        put("code", c.getString(0))
+                        put("word", c.getString(1))
+                        put("updated_at_ms", c.getLong(2))
+                        put("deleted", false)
+                    },
+                )
+            }
+        }
+        return arr
+    }
+
+    /**
+     * 合并来自 Win11 桌面端的增量操作：
+     * - 词频 bonus 取 max(local, remote) 并封顶 MAX_USER_BONUS（不递增本机 rev，避免回弹循环）
+     * - 置顶与软删除按 updated_at_ms LWW 处理
+     * - 自定义短语按 (abbr, content) 去重并集
+     */
+    fun mergeRemoteOps(ops: JSONArray): Int {
+        if (ops.length() == 0) return 0
+        val db = writableDatabase
+        var applied = 0
+        var phraseTouched = false
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+            for (i in 0 until ops.length()) {
+                val obj = ops.optJSONObject(i) ?: continue
+                val kind = obj.optString("kind", "")
+                val code = obj.optString("code", "").lowercase().trim()
+                val word = obj.optString("word", "").trim()
+                if (code.isEmpty() || word.isEmpty()) continue
+                val remoteTs = obj.optLong("updated_at_ms", now).coerceAtLeast(1L)
+                val deleted = obj.optBoolean("deleted", false)
+
+                when (kind) {
+                    "freq" -> {
+                        val src = obj.optString("source", "")
+                        if (src !in setOf("pinyin", "english", "phrase", "command")) continue
+                        val remoteBonus = obj.optInt("bonus", 0).coerceIn(0, MAX_USER_BONUS)
+                        val remotePinned = if (obj.optBoolean("pinned", false)) 1 else 0
+
+                        var exists = false
+                        var curBonus = 0
+                        var curTs = 0L
+                        var curPinned = 0
+                        var curRev = 0L
+                        var curDel = 0
+                        db.rawQuery(
+                            "SELECT bonus, last_used_ms, pinned, rev, deleted FROM user_freq WHERE source=? AND code=? AND word=?",
+                            arrayOf(src, code, word),
+                        ).use { c ->
+                            if (c.moveToFirst()) {
+                                exists = true
+                                curBonus = c.getInt(0)
+                                curTs = c.getLong(1)
+                                curPinned = c.getInt(2)
+                                curRev = c.getLong(3)
+                                curDel = c.getInt(4)
+                            }
+                        }
+
+                        if (deleted) {
+                            if (exists && curDel == 0 && remoteTs >= curTs) {
+                                val cv = ContentValues().apply {
+                                    put("source", src)
+                                    put("code", code)
+                                    put("word", word)
+                                    put("bonus", 0)
+                                    put("last_used_ms", remoteTs)
+                                    put("pinned", 0)
+                                    put("rev", curRev)
+                                    put("deleted", 1)
+                                }
+                                db.insertWithOnConflict("user_freq", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                                applied++
+                            }
+                        } else {
+                            val mergedBonus = maxOf(if (curDel == 0) curBonus else 0, remoteBonus)
+                            val mergedPinned = if (remoteTs >= curTs) remotePinned else curPinned
+                            val mergedTs = maxOf(curTs, remoteTs)
+                            if (!exists || curDel == 1 || mergedBonus != curBonus || mergedPinned != curPinned) {
+                                val cv = ContentValues().apply {
+                                    put("source", src)
+                                    put("code", code)
+                                    put("word", word)
+                                    put("bonus", mergedBonus)
+                                    put("last_used_ms", mergedTs)
+                                    put("pinned", mergedPinned)
+                                    put("rev", curRev) // 保持本地 rev 不变，防止下次把电脑的词再回推
+                                    put("deleted", 0)
+                                }
+                                db.insertWithOnConflict("user_freq", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                                applied++
+                            }
+                        }
+                    }
+
+                    "phrase" -> {
+                        if (deleted) {
+                            val n = db.delete("custom_phrases", "abbr=? AND content=?", arrayOf(code, word))
+                            if (n > 0) {
+                                phraseTouched = true
+                                applied++
+                            }
+                        } else {
+                            var found = false
+                            db.rawQuery(
+                                "SELECT 1 FROM custom_phrases WHERE abbr=? AND content=? AND deleted=0 LIMIT 1",
+                                arrayOf(code, word),
+                            ).use { c -> found = c.moveToFirst() }
+                            if (!found) {
+                                val cv = ContentValues().apply {
+                                    put("abbr", code)
+                                    put("content", word)
+                                    put("rev", 0L)
+                                    put("updated_at_ms", remoteTs)
+                                    put("deleted", 0)
+                                }
+                                db.insert("custom_phrases", null, cv)
+                                phraseTouched = true
+                                applied++
+                            }
+                        }
+                    }
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        cache.evictAll()
+        if (phraseTouched) loadPhrasesFromDb()
+        return applied
     }
 
     // =========================================================================
@@ -287,7 +569,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     private fun loadPhrasesFromDb() {
         phraseMap.clear()
-        readableDatabase.rawQuery("SELECT abbr, content FROM custom_phrases ORDER BY id ASC", null).use { c ->
+        readableDatabase.rawQuery("SELECT abbr, content FROM custom_phrases WHERE deleted=0 ORDER BY id ASC", null).use { c ->
             while (c.moveToNext()) {
                 phraseMap.getOrPut(c.getString(0)) { ArrayList() }.add(c.getString(1))
             }
@@ -315,7 +597,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     companion object {
         private const val DB_NAME = "qinshu_user.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val MAX_USER_BONUS = 15000
     }
 }

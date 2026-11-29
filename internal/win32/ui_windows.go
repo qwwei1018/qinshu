@@ -851,17 +851,21 @@ func (a *App) handleMenuCommand(cmd int) {
 	case cmd == cmdFuzzySouth:
 		cfg.ApplySouthPreset()
 		config.SaveAsync(cfg, a.baseDir)
+		a.eng.RefreshCandidates()
 	case cmd == cmdFuzzyAllOn:
 		cfg.SetAllFuzzy(true)
 		config.SaveAsync(cfg, a.baseDir)
+		a.eng.RefreshCandidates()
 	case cmd == cmdFuzzyAllOff:
 		cfg.SetAllFuzzy(false)
 		config.SaveAsync(cfg, a.baseDir)
+		a.eng.RefreshCandidates()
 	case cmd >= cmdFuzzyRuleBase && cmd < cmdFuzzyRuleBase+len(fuzzyMenuItems):
 		key := fuzzyMenuItems[cmd-cmdFuzzyRuleBase].key
 		cfg.FuzzyRules[key] = !cfg.FuzzyRules[key]
 		cfg.FuzzyEnabled = true
 		config.SaveAsync(cfg, a.baseDir)
+		a.eng.RefreshCandidates()
 	case cmd == cmdAuto4:
 		cfg.AutoCommit4thCode = !cfg.AutoCommit4thCode
 		config.SaveAsync(cfg, a.baseDir)

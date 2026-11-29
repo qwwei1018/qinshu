@@ -3,7 +3,7 @@ name: Build QinShu IME (Android APK)
 on:
   push:
     branches: [ main, master ]
-    tags: [ 'android-v*', 'v*' ]
+    tags: [ 'android-v*' ]
     paths:
       - 'android/**'
       - 'cmd/dictbuild/**'
@@ -34,7 +34,7 @@ jobs:
             VER="${VER#v}"
             PUBLISH="true"
           else
-            HEAD_TAG=$(git tag --points-at HEAD "android-v*" "v*" | head -n 1 || true)
+            HEAD_TAG=$(git tag --points-at HEAD "android-v*" | head -n 1 || true)
             if [ -n "$HEAD_TAG" ]; then
               TAG="$HEAD_TAG"
               VER="${TAG#android-v}"

@@ -28,6 +28,7 @@ import com.qinshu.ime.engine.SmartCapsule
 import com.qinshu.ime.engine.SmartRecognizer
 import com.qinshu.ime.engine.UserDictStore
 import com.qinshu.ime.smart.ClipboardStore
+import com.qinshu.ime.smart.LanSyncManager
 import com.qinshu.ime.smart.SmartCapsuleBus
 import com.qinshu.ime.ui.CandidateBarView
 import com.qinshu.ime.ui.ClipboardPanelView
@@ -206,6 +207,7 @@ class QinShuImeService : InputMethodService() {
         engine.emojiSuggestionEnabled = prefs.emojiSuggestionEnabled
         engine.numMode = false
         keyboardView?.hapticEnabled = prefs.hapticEnabled
+        LanSyncManager.tryDailyAutoSync(applicationContext, prefs, userStore)
 
         val variation = (info?.inputType ?: 0) and InputType.TYPE_MASK_VARIATION
         isPasswordField = variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||

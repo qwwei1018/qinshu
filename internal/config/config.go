@@ -1,7 +1,10 @@
 package config
 
 import (
+	"crypto/rand"
 	"encoding/json"
+	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sync"
@@ -10,7 +13,7 @@ import (
 
 const (
 	AppName    = "Qin书"
-	AppVersion = "2.0.3"
+	AppVersion = "2.0.4"
 
 	ModeMixed  = "mixed"  // 五笔拼音混输（参考万能五笔）
 	ModeWubi   = "wubi"   // 纯五笔86
@@ -110,6 +113,9 @@ type Config struct {
 	StatusBarX           int             `json:"status_bar_x"`
 	StatusBarY           int             `json:"status_bar_y"`
 	HasSavedStatusPos    bool            `json:"has_saved_status_pos"`
+	LanSyncEnabled       bool            `json:"lan_sync_enabled"`
+	LanSyncPort          int             `json:"lan_sync_port"`
+	LanSyncPin           string          `json:"lan_sync_pin"`
 }
 
 // DefaultFuzzyRules 返回默认开启的 12 组模糊音配置。
@@ -148,6 +154,9 @@ func Default() *Config {
 		AutoLearnPhrases:     true,
 		CtrlSpaceToggle:      true,
 		Theme:                "classic_light",
+		LanSyncEnabled:       true,
+		LanSyncPort:          47891,
+		LanSyncPin:           generateDefaultPin(),
 	}
 }
 
@@ -210,7 +219,6 @@ func BaseDir() string {
 	return "."
 }
 
-
 // UserDataDir 返回可写的用户数据目录：
 // - 绿色便携模式下直接使用 <baseDir>/data
 // - 当安装到只读目录（如 C:\Program Files\QinShu）时自动回退至 %APPDATA%\QinShu\data，避免 UAC 权限拒绝
@@ -271,7 +279,28 @@ func Load(baseDir string) *Config {
 	if cfg.PageSize > 9 {
 		cfg.PageSize = 9
 	}
+	needSave := false
+	if cfg.LanSyncPort <= 0 || cfg.LanSyncPort > 65535 {
+		cfg.LanSyncPort = 47891
+		needSave = true
+	}
+	if cfg.LanSyncPin == "" {
+		cfg.LanSyncPin = generateDefaultPin()
+		cfg.LanSyncEnabled = true
+		needSave = true
+	}
+	if needSave {
+		_ = Save(cfg, baseDir)
+	}
 	return cfg
+}
+
+func generateDefaultPin() string {
+	n, err := rand.Int(rand.Reader, big.NewInt(900000))
+	if err != nil {
+		return "682940"
+	}
+	return fmt.Sprintf("%06d", n.Int64()+100000)
 }
 
 // Save 同步将配置原子写入 data/config.json（适合退出前立即落盘）。
@@ -296,10 +325,10 @@ func Save(cfg *Config, baseDir string) error {
 }
 
 var (
-	asyncMu      sync.Mutex
-	asyncTimer   *time.Timer
-	pendingCfg   *Config
-	pendingDir   string
+	asyncMu    sync.Mutex
+	asyncTimer *time.Timer
+	pendingCfg *Config
+	pendingDir string
 )
 
 // SaveAsync 异步防抖落盘配置（消除键盘钩子热路径上的同步磁盘 I/O）。

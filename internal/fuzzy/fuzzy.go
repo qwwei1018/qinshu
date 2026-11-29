@@ -13,6 +13,21 @@ type QueryVariant struct {
 	Weight    float64
 }
 
+// Variant 表示简拼首字母模糊展开后的查询变体。
+type Variant struct {
+	FullKey string
+	Weight  float64
+}
+
+// 模糊音变体权重：用户主动开启模糊音即表示「认为这两个读音等价」，
+// 因此仅保留极小的降权用于同频打平，排序主要由词频决定，
+// 避免开启模糊音后高频词（如 si -> 是、lan -> 南）被生僻精确字压到后排。
+const (
+	initialFuzzyWeight  = 0.96
+	finalFuzzyWeight    = 0.96
+	initialsFuzzyWeight = 0.85
+)
+
 type strWeight struct {
 	val    string
 	weight float64
@@ -150,10 +165,10 @@ func ExpandSyllable(syl string, enabled bool, rules map[string]bool) []QueryVari
 				continue
 			}
 			if ini == pair.A && !seenIni[pair.B] {
-				iniVars = append(iniVars, strWeight{pair.B, 0.72})
+				iniVars = append(iniVars, strWeight{pair.B, initialFuzzyWeight})
 				seenIni[pair.B] = true
 			} else if ini == pair.B && !seenIni[pair.A] {
-				iniVars = append(iniVars, strWeight{pair.A, 0.72})
+				iniVars = append(iniVars, strWeight{pair.A, initialFuzzyWeight})
 				seenIni[pair.A] = true
 			}
 		}
@@ -165,21 +180,21 @@ func ExpandSyllable(syl string, enabled bool, rules map[string]bool) []QueryVari
 				continue
 			}
 			if fin == pair.A && !seenFin[pair.B] {
-				finVars = append(finVars, strWeight{pair.B, 0.75})
+				finVars = append(finVars, strWeight{pair.B, finalFuzzyWeight})
 				seenFin[pair.B] = true
 			} else if fin == pair.B && !seenFin[pair.A] {
-				finVars = append(finVars, strWeight{pair.A, 0.75})
+				finVars = append(finVars, strWeight{pair.A, finalFuzzyWeight})
 				seenFin[pair.A] = true
 			} else if (pair.Rule == "an_ang" || pair.Rule == "en_eng" || pair.Rule == "in_ing") && strings.HasSuffix(fin, pair.A) {
 				cand := fin[:len(fin)-len(pair.A)] + pair.B
 				if !seenFin[cand] {
-					finVars = append(finVars, strWeight{cand, 0.75})
+					finVars = append(finVars, strWeight{cand, finalFuzzyWeight})
 					seenFin[cand] = true
 				}
 			} else if (pair.Rule == "an_ang" || pair.Rule == "en_eng" || pair.Rule == "in_ing") && strings.HasSuffix(fin, pair.B) {
 				cand := fin[:len(fin)-len(pair.B)] + pair.A
 				if !seenFin[cand] {
-					finVars = append(finVars, strWeight{cand, 0.75})
+					finVars = append(finVars, strWeight{cand, finalFuzzyWeight})
 					seenFin[cand] = true
 				}
 			}
@@ -416,6 +431,82 @@ func ExpandQuery(raw string, enabled bool, rules map[string]bool, maxVariants in
 			return out[i].Weight > out[j].Weight
 		}
 		return len(out[i].Syllables) < len(out[j].Syllables)
+	})
+	if len(out) > maxVariants {
+		out = out[:maxVariants]
+	}
+	return out
+}
+
+// ExpandInitials 展开简拼首字母的模糊音变体（针对首字母不同的 l/n、f/h、r/l、k/g 规则）。
+// 例如开启 l_n 时，"ln" 会同时产出 "nl"、"nn"、"ll"，用于命中「能力 / 年龄」等词。
+func ExpandInitials(initials string, enabled bool, rules map[string]bool, maxVariants int) []Variant {
+	s := strings.ToLower(strings.TrimSpace(initials))
+	if s == "" {
+		return nil
+	}
+	if !enabled {
+		return []Variant{{FullKey: s, Weight: 1.0}}
+	}
+	if maxVariants <= 0 {
+		maxVariants = 12
+	}
+
+	charAlts := make(map[byte][]byte, 8)
+	link := func(rule string, a, b byte) {
+		if rules[rule] {
+			charAlts[a] = append(charAlts[a], b)
+			charAlts[b] = append(charAlts[b], a)
+		}
+	}
+	link("l_n", 'l', 'n')
+	link("f_h", 'f', 'h')
+	link("r_l", 'r', 'l')
+	link("k_g", 'k', 'g')
+
+	if len(charAlts) == 0 {
+		return []Variant{{FullKey: s, Weight: 1.0}}
+	}
+
+	cur := []Variant{{FullKey: "", Weight: 1.0}}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		alts := charAlts[ch]
+		next := make([]Variant, 0, len(cur)*(1+len(alts)))
+		for _, item := range cur {
+			next = append(next, Variant{FullKey: item.FullKey + string(ch), Weight: item.Weight})
+			for _, alt := range alts {
+				next = append(next, Variant{
+					FullKey: item.FullKey + string(alt),
+					Weight:  math.Round(item.Weight*initialsFuzzyWeight*10000) / 10000,
+				})
+			}
+		}
+		sort.Slice(next, func(a, b int) bool {
+			return next[a].Weight > next[b].Weight
+		})
+		if len(next) > maxVariants {
+			next = next[:maxVariants]
+		}
+		cur = next
+	}
+
+	// 去重并保留最高权重
+	seen := make(map[string]float64, len(cur))
+	out := make([]Variant, 0, len(cur))
+	for _, v := range cur {
+		if prev, ok := seen[v.FullKey]; !ok || v.Weight > prev {
+			seen[v.FullKey] = v.Weight
+		}
+	}
+	for k, w := range seen {
+		out = append(out, Variant{FullKey: k, Weight: w})
+	}
+	sort.Slice(out, func(a, b int) bool {
+		if out[a].Weight != out[b].Weight {
+			return out[a].Weight > out[b].Weight
+		}
+		return out[a].FullKey < out[b].FullKey
 	})
 	if len(out) > maxVariants {
 		out = out[:maxVariants]

@@ -204,6 +204,15 @@ func (e *Engine) ToggleFuzzy() bool {
 	return e.Config.FuzzyEnabled
 }
 
+// RefreshCandidates 设置项（模糊音开关 / 细项 / 输入模式等）变更后立即按新配置重算候选，无需重启输入法进程。
+func (e *Engine) RefreshCandidates() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.buffer != "" {
+		e.refreshCandidatesLocked()
+	}
+}
+
 // Clear 清空当前编码缓冲。
 func (e *Engine) Clear() {
 	e.mu.Lock()

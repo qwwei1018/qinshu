@@ -25,11 +25,11 @@ import com.qinshu.ime.config.PrefsManager
 import com.qinshu.ime.config.QinTheme
 import com.qinshu.ime.engine.LayoutMode
 import com.qinshu.ime.engine.UserDictStore
-import com.qinshu.ime.smart.WebDavSyncManager
+import com.qinshu.ime.smart.LanSyncManager
 import kotlin.concurrent.thread
 
 /**
- * 极简独立设置页（v1.1 升级版：新增键盘高度、单手模式、按键气泡预览与 NAS/WebDAV 双端同步）。
+ * 极简独立设置页（v1.1 升级版：新增键盘高度、单手模式、按键气泡预览与局域网每日增量同步）。
  */
 class SettingsActivity : Activity() {
 
@@ -173,34 +173,50 @@ class SettingsActivity : Activity() {
             })
         }
 
-        // 5. NAS / WebDAV 双端词频双向同步
-        root.addView(sectionTitle("NAS / WebDAV 桌面与手机词频同步（可选）", d))
-        val urlInput = EditText(this).apply {
-            hint = "WebDAV 目录地址，如 http://192.168.1.10:5005/qinshu"
-            setText(prefs.webdavUrl)
+        // 5. 局域网每日自动增量同步（零监听、零 WebDAV，1 电脑 + 多手机）
+        root.addView(sectionTitle("局域网每日自动增量同步（与 Win11 桌面端互通）", d))
+        root.addView(Switch(this).apply {
+            text = "每天首次在 Wi-Fi 下打字时自动检查同步一次"
+            isChecked = prefs.lanSyncEnabled
+            setOnCheckedChangeListener { _, c -> prefs.lanSyncEnabled = c }
+        })
+        val pinInput = EditText(this).apply {
+            hint = "电脑端 6 位配对码（见电脑端 config.json 的 lan_sync_pin）"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(prefs.lanSyncPin)
         }
-        val userInput = EditText(this).apply {
-            hint = "WebDAV 用户名"
-            setText(prefs.webdavUser)
+        val ipInput = EditText(this).apply {
+            hint = "电脑局域网 IP（留空则自动发现，如 192.168.2.10）"
+            setText(prefs.lanPeerIp)
         }
-        val passInput = EditText(this).apply {
-            hint = "WebDAV 密码"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setText(prefs.webdavPass)
+        fun formatSyncStatus(): String {
+            val today = LanSyncManager.todayString()
+            val gateLabel = when {
+                prefs.lanLastSuccessDate == today -> "今日已连上电脑完成检查（明天再自动检）"
+                prefs.lanMissDate == today && prefs.lanMissCount > 0 ->
+                    "今日暂未找到电脑（当前 Wi-Fi 已试 ${prefs.lanMissCount}/${LanSyncManager.MAX_MISSES_PER_NET} 次，切网或冷却后重试）"
+                else -> "今日尚未同步"
+            }
+            return "状态：$gateLabel\n最近记录：${prefs.lanLastSyncSummary}"
         }
-        root.addView(urlInput)
-        root.addView(userInput)
-        root.addView(passInput)
+        val statusText = TextView(this).apply {
+            text = formatSyncStatus()
+            textSize = 12.5f
+            setPadding(0, (4 * d).toInt(), 0, (8 * d).toInt())
+        }
+        root.addView(pinInput)
+        root.addView(ipInput)
+        root.addView(statusText)
         root.addView(Button(this).apply {
-            text = "保存配置并立即双向同步 user_dict.json"
+            text = "保存配对码并立即手动同步一次"
             setOnClickListener {
-                prefs.webdavUrl = urlInput.text.toString()
-                prefs.webdavUser = userInput.text.toString()
-                prefs.webdavPass = passInput.text.toString()
-                Toast.makeText(this@SettingsActivity, "正在连接 WebDAV 同步…", Toast.LENGTH_SHORT).show()
+                prefs.lanSyncPin = pinInput.text.toString()
+                prefs.lanPeerIp = ipInput.text.toString()
+                Toast.makeText(this@SettingsActivity, "正在局域网增量同步…", Toast.LENGTH_SHORT).show()
                 thread {
-                    val res = WebDavSyncManager.syncUserDict(prefs, userStore)
+                    val res = LanSyncManager.syncNowManual(this@SettingsActivity, prefs, userStore)
                     runOnUiThread {
+                        statusText.text = formatSyncStatus()
                         Toast.makeText(this@SettingsActivity, res.message, Toast.LENGTH_LONG).show()
                     }
                 }
