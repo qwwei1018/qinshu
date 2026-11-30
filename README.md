@@ -17,10 +17,11 @@
 
 ## 下载与安装（Releases）
 
-1. 前往本仓库 [Releases](https://github.com/qwwei1018/qinshu/releases) 下载最新版本的压缩包（例如 `QinShu-IME-TSF-Win11-Full-v2.0.4.zip`）并解压。
-2. 双击运行 **`安装_Qin书TSF.bat`**（自动复制文件至 `C:\Program Files\QinShu`，注册 x64/x86 TSF COM 组件，配置开机自启并启动后台服务）。
-3. 按 **`Win + Space`** 切换到 **「Qin书」** 即可开始输入。
-4. 如需卸载，双击运行 **`卸载_Qin书TSF.bat`**。
+1. **推荐（一键安装 / 无损覆盖升级）**：前往本仓库 [Releases](https://github.com/qwwei1018/qinshu/releases) 下载单文件安装包 **`QinShu-Setup-v2.0.5.exe`** 并双击安装；
+   - 自动关闭旧进程并安全替换被占用的程序/DLL、注册 x64/x86 TSF、配置开机自启与局域网同步防火墙规则并自动启动。
+   - **个人词频、自定义短语与局域网配对码独立保存在 `%APPDATA%\QinShu\data`**，覆盖升级或卸载重装永不丢失；今后还可直接在悬浮状态栏右键点击 **「检查更新」** 实现一键静默升级。
+2. **绿色压缩包方式**：也可下载 `QinShu-IME-TSF-Win11-Full-v2.0.5.zip` 解压后双击 **`安装_Qin书TSF.bat`**。
+3. 按 **`Win + Space`** 切换到 **「Qin书」** 即可开始输入；如需卸载，可在 Windows「设置 → 应用」中卸载或运行 `卸载_Qin书TSF.bat`。
 
 > [!TIP]
 > 解压后也可直接双击 **`Qin书.exe`** 免安装体验（基于全局低级键盘钩子的便携模式）。
@@ -60,6 +61,10 @@
 
 ## 版本记录
 
+- **v2.0.5**
+  - 新增单文件一键安装/覆盖升级程序 `QinShu-Setup-vX.Y.Z.exe`（基于 Inno Setup，自动安全替换被占用进程/DLL、注册 x64/x86 TSF、放行局域网防火墙并自动重启服务）；
+  - 个人词频（`user_dict.json`）、自定义短语（`phrases.txt`）、配置文件（`config.json`）及同步日志（`sync_oplog.jsonl` / `lan_sync_peers.json`）彻底分离至 `%APPDATA%\QinShu\data`，首次升级自动无损迁移旧数据，覆盖升级与卸载重装永不丢失词库；
+  - 修复旧版 `config.json` 升级未持久化 `lan_sync_pin` 的问题，并在悬浮状态栏右键菜单新增 **「查看局域网同步配对码」** 与 **「检查更新（支持一键静默升级）」**。
 - **v2.0.4**
   - 新增局域网每日增量自动同步服务（被动监听 `TCP 47891` / `UDP 47890`，支持 6 位配对码 HMAC-SHA256 验签、一电脑多手机独立水位线汇聚及五笔词频保护），同步更新安装脚本自动放行专用网络防火墙规则；
   - 优化拼音模糊音排序权重、整句跨度加分与简拼首字母模糊展开（`ExpandInitials`），支持托盘菜单修改模糊音设置后立即刷新候选（`RefreshCandidates`）。

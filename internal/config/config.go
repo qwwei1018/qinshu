@@ -7,13 +7,14 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
 
 const (
 	AppName    = "Qin书"
-	AppVersion = "2.0.4"
+	AppVersion = "2.0.5"
 
 	ModeMixed  = "mixed"  // 五笔拼音混输（参考万能五笔）
 	ModeWubi   = "wubi"   // 纯五笔86
@@ -219,14 +220,91 @@ func BaseDir() string {
 	return "."
 }
 
+var migratedPairs sync.Map
+
+var userDataFilesToMigrate = []string{
+	"config.json",
+	"user_dict.json",
+	"phrases.txt",
+	"sync_oplog.jsonl",
+	"lan_sync_peers.json",
+	"wubi86_extra.txt",
+	"pinyin_extra.txt",
+}
+
+func isInstalledDir(baseDir string) bool {
+	if baseDir == "" {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(baseDir, "portable.flag")); err == nil {
+		return false
+	}
+	clean := strings.ToLower(filepath.Clean(baseDir))
+	for _, envKey := range []string{"ProgramFiles", "ProgramFiles(x86)", "ProgramData"} {
+		if v := os.Getenv(envKey); v != "" {
+			root := strings.ToLower(filepath.Clean(v))
+			if clean == root || strings.HasPrefix(clean, root+string(filepath.Separator)) {
+				return true
+			}
+		}
+	}
+	return strings.Contains(clean, `\program files\`) ||
+		strings.Contains(clean, `\program files (x86)\`) ||
+		strings.Contains(clean, `/program files/`) ||
+		strings.Contains(clean, `/program files (x86)/`)
+}
+
+// migrateLegacyUserFiles 将旧版安装目录 <installDir>/data 中的个人词库与配置无损迁移至独立用户目录（不覆盖已存在文件）。
+func migrateLegacyUserFiles(srcDir, dstDir string) {
+	if srcDir == "" || dstDir == "" || strings.EqualFold(filepath.Clean(srcDir), filepath.Clean(dstDir)) {
+		return
+	}
+	key := strings.ToLower(filepath.Clean(srcDir)) + "->" + strings.ToLower(filepath.Clean(dstDir))
+	if _, loaded := migratedPairs.LoadOrStore(key, true); loaded {
+		return
+	}
+	_ = os.MkdirAll(dstDir, 0o755)
+	for _, name := range userDataFilesToMigrate {
+		dst := filepath.Join(dstDir, name)
+		if _, err := os.Stat(dst); !os.IsNotExist(err) {
+			continue
+		}
+		src := filepath.Join(srcDir, name)
+		info, err := os.Stat(src)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			continue
+		}
+		raw, err := os.ReadFile(src)
+		if err != nil {
+			continue
+		}
+		tmp := dst + ".migrating"
+		if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+			_ = os.Remove(tmp)
+			continue
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			_ = os.Remove(tmp)
+		}
+	}
+}
+
 // UserDataDir 返回可写的用户数据目录：
-// - 绿色便携模式下直接使用 <baseDir>/data
-// - 当安装到只读目录（如 C:\Program Files\QinShu）时自动回退至 %APPDATA%\QinShu\data，避免 UAC 权限拒绝
+// - 安装在 Program Files 下时固定使用 %APPDATA%\QinShu\data，确保覆盖升级或卸载不丢失词库（首次升级自动无损迁移旧数据）
+// - 绿色便携模式下直接使用 <baseDir>/data（不可写时回退至 %APPDATA%\QinShu\data）
 func UserDataDir(baseDir string) string {
 	if baseDir == "" {
 		baseDir = BaseDir()
 	}
 	localData := filepath.Join(baseDir, "data")
+	if isInstalledDir(baseDir) {
+		if cfgRoot, err := os.UserConfigDir(); err == nil && cfgRoot != "" {
+			appData := filepath.Join(cfgRoot, "QinShu", "data")
+			_ = os.MkdirAll(appData, 0o755)
+			migrateLegacyUserFiles(localData, appData)
+			return appData
+		}
+	}
 	if os.MkdirAll(localData, 0o755) == nil {
 		probe := filepath.Join(localData, ".write_probe")
 		if f, err := os.OpenFile(probe, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644); err == nil {
@@ -238,6 +316,7 @@ func UserDataDir(baseDir string) string {
 	if cfgRoot, err := os.UserConfigDir(); err == nil && cfgRoot != "" {
 		appData := filepath.Join(cfgRoot, "QinShu", "data")
 		_ = os.MkdirAll(appData, 0o755)
+		migrateLegacyUserFiles(localData, appData)
 		return appData
 	}
 	return localData
@@ -255,6 +334,8 @@ func Load(baseDir string) *Config {
 		_ = Save(cfg, baseDir)
 		return cfg
 	}
+	cfg.LanSyncPin = ""
+	cfg.LanSyncPort = 0
 	if err := json.Unmarshal(raw, cfg); err != nil {
 		return Default()
 	}

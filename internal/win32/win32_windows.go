@@ -78,6 +78,17 @@ var (
 	procBitBlt                 = modGdi32.NewProc("BitBlt")
 
 	procShellExecuteW = modShell32.NewProc("ShellExecuteW")
+	procMessageBoxW   = modUser32.NewProc("MessageBoxW")
+)
+
+const (
+	MB_OK              = 0x00000000
+	MB_YESNO           = 0x00000004
+	MB_ICONERROR       = 0x00000010
+	MB_ICONQUESTION    = 0x00000020
+	MB_ICONINFORMATION = 0x00000040
+	MB_TOPMOST         = 0x00040000
+	IDYES              = 6
 )
 
 const (
@@ -264,6 +275,30 @@ func OpenFolderInExplorer(path string) {
 	verb, _ := syscall.UTF16PtrFromString("open")
 	target, _ := syscall.UTF16PtrFromString(path)
 	_, _, _ = procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(target)), 0, 0, 1)
+}
+
+// ShowMessageBox 弹出原生 Win32 置顶提示框。
+func ShowMessageBox(hwnd uintptr, title, text string, flags uint32) int32 {
+	tPtr, _ := syscall.UTF16PtrFromString(title)
+	mPtr, _ := syscall.UTF16PtrFromString(text)
+	ret, _, _ := procMessageBoxW.Call(hwnd, uintptr(unsafe.Pointer(mPtr)), uintptr(unsafe.Pointer(tPtr)), uintptr(flags))
+	return int32(ret)
+}
+
+// LaunchElevated 以管理员权限启动外部可执行文件（例如一键安装程序）。
+func LaunchElevated(exePath, args string) error {
+	verb, _ := syscall.UTF16PtrFromString("runas")
+	target, _ := syscall.UTF16PtrFromString(exePath)
+	var paramsPtr uintptr
+	if args != "" {
+		p, _ := syscall.UTF16PtrFromString(args)
+		paramsPtr = uintptr(unsafe.Pointer(p))
+	}
+	ret, _, err := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(target)), paramsPtr, 0, 1)
+	if ret <= 32 {
+		return fmt.Errorf("启动安装程序失败 (code=%d): %v", ret, err)
+	}
+	return nil
 }
 
 var sendQueue = make(chan string, 128)

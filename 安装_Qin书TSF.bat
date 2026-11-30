@@ -32,10 +32,16 @@ if not exist "Qin书.exe" (
 
 echo [1/4] 停止旧进程并复制文件至 %INSTALL_DIR% ...
 taskkill /f /im "Qin书.exe" >nul 2>&1
+timeout /t 1 /nobreak >nul
 if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
+del /f /q "%INSTALL_DIR%\Qin书.exe.old*" >nul 2>&1
 del /f /q "%INSTALL_DIR%\QinShuTSF_*.dll.old*" >nul 2>&1
 del /f /q "%INSTALL_DIR%\QinShuTSF_*.old*.dll" >nul 2>&1
-copy /y "Qin书.exe" "%INSTALL_DIR%\" >nul
+copy /y "Qin书.exe" "%INSTALL_DIR%\" >nul 2>&1
+if %errorlevel% neq 0 (
+    move /y "%INSTALL_DIR%\Qin书.exe" "%INSTALL_DIR%\Qin书.exe.old.%RANDOM%" >nul 2>&1
+    copy /y "Qin书.exe" "%INSTALL_DIR%\" >nul
+)
 copy /y "QinShuTSF_x64.dll" "%INSTALL_DIR%\" >nul 2>&1
 if %errorlevel% neq 0 (
     move /y "%INSTALL_DIR%\QinShuTSF_x64.dll" "%INSTALL_DIR%\QinShuTSF_x64.dll.old.%RANDOM%" >nul 2>&1
@@ -48,7 +54,11 @@ if exist "QinShuTSF_x86.dll" (
         copy /y "QinShuTSF_x86.dll" "%INSTALL_DIR%\" >nul
     )
 )
-xcopy /e /i /y "data" "%INSTALL_DIR%\data" >nul
+if not exist "%INSTALL_DIR%\data" mkdir "%INSTALL_DIR%\data"
+for %%F in (wubi86.txt pinyin.txt english.txt emoji_pinyin.txt) do (
+    if exist "data\%%F" copy /y "data\%%F" "%INSTALL_DIR%\data\" >nul
+)
+if not exist "%INSTALL_DIR%\data\phrases.txt" if exist "data\phrases.txt" copy /y "data\phrases.txt" "%INSTALL_DIR%\data\" >nul
 if exist "assets" xcopy /e /i /y "assets" "%INSTALL_DIR%\assets" >nul
 
 echo [2/4] 注册 Windows 11 原生 TSF 输入法 (x64 + 可选 x86)...

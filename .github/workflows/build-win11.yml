@@ -34,7 +34,7 @@ jobs:
             } else {
               $changed = @(git diff --name-only HEAD~1 HEAD 2>$null)
               $hasWinChanges = $changed.Count -eq 0 -or ($changed | Where-Object {
-                $_ -match '^(cmd/qinshu|cmd/qinshu-cli|internal|tsf|assets|data/(pinyin|english|wubi86|phrases)\.txt|go\.mod|.*\.bat$|README\.md$)'
+                $_ -match '^(cmd/qinshu|cmd/qinshu-cli|internal|tsf|installer|assets|data/(pinyin|english|wubi86|phrases)\.txt|go\.mod|.*\.bat$|README\.md$)'
               }).Count -gt 0
               $cfg = Get-Content -Raw "internal/config/config.go"
               if ($cfg -match 'AppVersion\s*=\s*"([^"]+)"') {
@@ -91,6 +91,26 @@ jobs:
           Copy-Item dist/Qin书/Qin书.exe dist/QinShu-Portable.exe
           Compress-Archive -Path dist/Qin书/* -DestinationPath "dist/QinShu-IME-TSF-Win11-Full-${{ steps.meta.outputs.tag }}.zip" -Force
 
+      - name: Build Single-File Windows Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) { $iscc = $defaultPath }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $appVer = $tag -replace '^[vV]', ''
+          & $iscc "/DMyAppVersion=$appVer" "/DMyAppTag=$tag" "installer\qinshu.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setupExe = "dist/QinShu-Setup-$tag.exe"
+          if (-not (Test-Path $setupExe)) { throw "Missing $setupExe" }
+          Get-Item $setupExe | Select-Object Name, Length
+
       - name: Upload Windows 11 Native TSF Full Package
         uses: actions/upload-artifact@v4
         with:
@@ -106,5 +126,6 @@ jobs:
           generate_release_notes: true
           make_latest: true
           files: |
+            dist/QinShu-Setup-${{ steps.meta.outputs.tag }}.exe
             dist/QinShu-IME-TSF-Win11-Full-${{ steps.meta.outputs.tag }}.zip
             dist/QinShu-Portable.exe

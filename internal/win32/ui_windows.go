@@ -3,9 +3,11 @@
 package win32
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -14,6 +16,7 @@ import (
 
 	"qinshu/internal/config"
 	"qinshu/internal/engine"
+	"qinshu/internal/updater"
 )
 
 const (
@@ -33,9 +36,9 @@ const (
 	WM_LBUTTONUP      = 0x0202
 	WM_RBUTTONUP      = 0x0205
 	WM_CAPTURECHANGED = 0x0215
-	WM_USER          = 0x0400
-	wmRefreshUI      = WM_USER + 101
-	wmShiftTap       = WM_USER + 102
+	WM_USER           = 0x0400
+	wmRefreshUI       = WM_USER + 101
+	wmShiftTap        = WM_USER + 102
 
 	MA_NOACTIVATE = 3
 
@@ -80,6 +83,8 @@ const (
 	cmdReloadDict    = 1040
 	cmdOpenDataDir   = 1041
 	cmdEditPhrases   = 1042
+	cmdShowLanPin    = 1043
+	cmdCheckUpdate   = 1044
 	cmdExitApp       = 1099
 	cmdFuzzyRuleBase = 2000
 )
@@ -164,6 +169,7 @@ type App struct {
 
 	menuOpen atomic.Bool
 	exiting  atomic.Bool
+	updating atomic.Bool
 	exitOnce sync.Once
 }
 
@@ -816,9 +822,11 @@ func (a *App) showContextMenu(hwnd uintptr) {
 	appendMenuItem(menu, checkedFlag(cfg.Theme == "wanneng_blue"), cmdThemeBlue, "主题：万能蓝")
 	appendMenuItem(menu, checkedFlag(cfg.Theme == "dark_slate"), cmdThemeDark, "主题：深邃暗")
 	appendMenuItem(menu, MF_SEPARATOR, 0, "")
-	appendMenuItem(menu, MF_STRING, cmdEditPhrases, "编辑自定义短语 (data/phrases.txt)")
-	appendMenuItem(menu, MF_STRING, cmdOpenDataDir, "打开词库目录 (data/)")
+	appendMenuItem(menu, MF_STRING, cmdEditPhrases, "编辑自定义短语 (phrases.txt)")
+	appendMenuItem(menu, MF_STRING, cmdOpenDataDir, "打开个人词库目录")
 	appendMenuItem(menu, MF_STRING, cmdReloadDict, "重新加载词库与短语")
+	appendMenuItem(menu, MF_STRING, cmdShowLanPin, fmt.Sprintf("查看局域网同步配对码 (%s)", cfg.LanSyncPin))
+	appendMenuItem(menu, MF_STRING, cmdCheckUpdate, fmt.Sprintf("检查更新 (当前 v%s)", config.AppVersion))
 	appendMenuItem(menu, MF_STRING, cmdExitApp, "退出 Qin书输入法")
 
 	var pt point
@@ -901,11 +909,90 @@ func (a *App) handleMenuCommand(cmd int) {
 		return
 	case cmd == cmdReloadDict:
 		a.eng.Dict.Reload()
+	case cmd == cmdShowLanPin:
+		pin := cfg.LanSyncPin
+		port := cfg.LanSyncPort
+		userDir := config.UserDataDir(a.baseDir)
+		go func() {
+			msg := fmt.Sprintf("6 位局域网同步配对码：%s\n监听端口：TCP %d / UDP 47890\n\n个人词库与配置目录：\n%s", pin, port, userDir)
+			ShowMessageBox(0, "Qin书输入法 — 局域网同步信息", msg, MB_OK|MB_ICONINFORMATION|MB_TOPMOST)
+		}()
+		return
+	case cmd == cmdCheckUpdate:
+		a.checkAndInstallUpdateAsync()
+		return
 	case cmd == cmdExitApp:
 		a.requestExit()
 		return
 	}
 	a.refreshAllWindows()
+}
+
+func (a *App) checkAndInstallUpdateAsync() {
+	if !a.updating.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer a.updating.Store(false)
+		ctx := context.Background()
+		info, hasUpdate, err := updater.CheckLatest(ctx, config.AppVersion)
+		if err != nil {
+			res := ShowMessageBox(
+				0,
+				"Qin书输入法 — 检查更新",
+				fmt.Sprintf("检查更新失败：%v\n\n是否打开 GitHub Releases 下载页面？", err),
+				MB_YESNO|MB_ICONERROR|MB_TOPMOST,
+			)
+			if res == IDYES {
+				OpenFolderInExplorer(updater.ReleasesPageURL)
+			}
+			return
+		}
+		if !hasUpdate {
+			ShowMessageBox(
+				0,
+				"Qin书输入法 — 检查更新",
+				fmt.Sprintf("当前已是最新版本 (v%s)。", config.AppVersion),
+				MB_OK|MB_ICONINFORMATION|MB_TOPMOST,
+			)
+			return
+		}
+
+		notes := strings.TrimSpace(info.Body)
+		if runes := []rune(notes); len(runes) > 400 {
+			notes = string(runes[:400]) + "..."
+		}
+		prompt := fmt.Sprintf(
+			"发现新版本：%s（当前 v%s）\n\n%s\n\n是否立即下载并一键静默升级？\n（个人词频、自定义短语与配对码将完整保留）",
+			info.TagName, config.AppVersion, notes,
+		)
+		if ShowMessageBox(0, "Qin书输入法 — 发现新版本", prompt, MB_YESNO|MB_ICONQUESTION|MB_TOPMOST) != IDYES {
+			return
+		}
+
+		setupPath, err := updater.DownloadInstaller(ctx, info)
+		if err != nil {
+			ShowMessageBox(
+				0,
+				"Qin书输入法 — 下载失败",
+				fmt.Sprintf("下载安装包失败：%v", err),
+				MB_OK|MB_ICONERROR|MB_TOPMOST,
+			)
+			return
+		}
+
+		a.eng.Dict.FlushUserDict()
+		config.FlushAsync()
+
+		if err := LaunchElevated(setupPath, "/SILENT /NORESTART"); err != nil {
+			ShowMessageBox(
+				0,
+				"Qin书输入法 — 启动升级失败",
+				fmt.Sprintf("未能启动安装程序：%v\n\n安装包已下载至：\n%s", err, setupPath),
+				MB_OK|MB_ICONERROR|MB_TOPMOST,
+			)
+		}
+	}()
 }
 
 func lowWord(lp uintptr) int32 {

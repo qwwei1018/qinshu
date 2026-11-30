@@ -5,7 +5,8 @@
 dist/
 build-tsf-x64/
 build-tsf-x86/
-QinShu-IME-TSF-Win11-Full/
+QinShu-IME-TSF-Win11-Full*/
+QinShu-IME-TSF-Win11-Full*.zip
 android/.gradle/
 android/build/
 android/app/build/

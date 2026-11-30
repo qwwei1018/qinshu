@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"testing"
@@ -42,9 +43,16 @@ func signedRequest(t *testing.T, method, url, pin string, payload any) *http.Res
 
 func TestStarTopologyMultiPhoneIncrementalSync(t *testing.T) {
 	dir := t.TempDir()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("alloc free port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
 	cfg := config.Default()
 	cfg.LanSyncEnabled = true
-	cfg.LanSyncPort = 0 // 随机可用端口
+	cfg.LanSyncPort = port
 	cfg.LanSyncPin = "839204"
 
 	d := dict.NewWithUserDir(dir, dir)
