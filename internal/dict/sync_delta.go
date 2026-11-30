@@ -123,6 +123,63 @@ func compactOps(ops []DeltaOp) []DeltaOp {
 	return out
 }
 
+// mergeExportOps 合并同一 key 的导出条目，确保非删除词频取 max(Bonus) 且不降级已有高分。
+func mergeExportOps(ops []DeltaOp) []DeltaOp {
+	if len(ops) <= 1 {
+		return ops
+	}
+	idxByKey := make(map[string]int, len(ops))
+	out := make([]DeltaOp, 0, len(ops))
+	for _, op := range ops {
+		k := opKey(op)
+		if pos, exists := idxByKey[k]; exists {
+			prev := out[pos]
+			if !prev.Deleted && !op.Deleted {
+				if prev.Bonus > op.Bonus {
+					op.Bonus = prev.Bonus
+				}
+				if prev.Pinned {
+					op.Pinned = true
+				}
+				if prev.UpdatedAtMs > op.UpdatedAtMs {
+					op.UpdatedAtMs = prev.UpdatedAtMs
+				}
+				if prev.Seq > op.Seq {
+					op.Seq = prev.Seq
+				}
+			}
+			out[pos] = op
+			continue
+		}
+		idxByKey[k] = len(out)
+		out = append(out, op)
+	}
+	return out
+}
+
+// wordToFullPinyinLocked 将桌面端多字中文词（2~6 字）按单字拼音表映射为无分隔全拼，
+// 用于把电脑五笔打熟的常用词同步为手机端拼音词频；单字不派生以免污染单音节排序。
+func (d *Dictionary) wordToFullPinyinLocked(word string) string {
+	runes := []rune(strings.TrimSpace(word))
+	if len(runes) < 2 || len(runes) > 6 {
+		return ""
+	}
+	var sb strings.Builder
+	for _, r := range runes {
+		py := strings.ToLower(strings.TrimSpace(d.charToPinyin[string(r)]))
+		if py == "" {
+			return ""
+		}
+		for i := 0; i < len(py); i++ {
+			if py[i] < 'a' || py[i] > 'z' {
+				return ""
+			}
+		}
+		sb.WriteString(py)
+	}
+	return sb.String()
+}
+
 // SyncSeq 返回桌面端当前单调递增的变更流水号。
 func (d *Dictionary) SyncSeq() int64 {
 	d.mu.RLock()
@@ -130,13 +187,20 @@ func (d *Dictionary) SyncSeq() int64 {
 	return d.syncSeq
 }
 
-// HasSyncableData 判断本机是否已有可同步的非五笔词频或自定义短语。
+// HasSyncableData 判断本机是否已有可同步的词频（含多字五笔熟词派生）或自定义短语。
 func (d *Dictionary) HasSyncableData() bool {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	for _, secName := range []string{"pinyin", "english", "phrase", "command"} {
 		for _, bucket := range d.userFreq[secName] {
 			if len(bucket) > 0 {
+				return true
+			}
+		}
+	}
+	for _, bucket := range d.userFreq["wubi"] {
+		for word, bonus := range bucket {
+			if bonus > 0 && d.wordToFullPinyinLocked(word) != "" {
 				return true
 			}
 		}
@@ -150,6 +214,7 @@ func (d *Dictionary) HasSyncableData() bool {
 }
 
 // ExportDelta 导出 seq > sinceSeq 的压缩后增量操作列表。
+// 当 excludeWubi=true 时不直接发送 wubi 编码，而是把多字五笔熟词自动派生为 pinyin 词频发给安卓端。
 func (d *Dictionary) ExportDelta(sinceSeq int64, excludeWubi bool) ([]DeltaOp, int64) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -160,11 +225,25 @@ func (d *Dictionary) ExportDelta(sinceSeq int64, excludeWubi bool) ([]DeltaOp, i
 			continue
 		}
 		if excludeWubi && op.Kind == "freq" && op.Source == "wubi" {
+			if !op.Deleted && op.Bonus > 0 {
+				if pyCode := d.wordToFullPinyinLocked(op.Word); pyCode != "" {
+					raw = append(raw, DeltaOp{
+						Seq:         op.Seq,
+						Kind:        "freq",
+						Source:      "pinyin",
+						Code:        pyCode,
+						Word:        op.Word,
+						Bonus:       op.Bonus,
+						Pinned:      op.Pinned,
+						UpdatedAtMs: op.UpdatedAtMs,
+					})
+				}
+			}
 			continue
 		}
 		raw = append(raw, op)
 	}
-	return compactOps(raw), d.syncSeq
+	return mergeExportOps(raw), d.syncSeq
 }
 
 // ExportFullSnapshot 导出当前全量用户词频与自定义短语快照（供新手机首次配对使用）。
@@ -196,6 +275,25 @@ func (d *Dictionary) ExportFullSnapshot(excludeWubi bool) ([]DeltaOp, int64) {
 			}
 		}
 	}
+	if excludeWubi {
+		for _, words := range d.userFreq["wubi"] {
+			for word, bonus := range words {
+				if bonus <= 0 {
+					continue
+				}
+				if pyCode := d.wordToFullPinyinLocked(word); pyCode != "" {
+					out = append(out, DeltaOp{
+						Kind:        "freq",
+						Source:      "pinyin",
+						Code:        pyCode,
+						Word:        word,
+						Bonus:       bonus,
+						UpdatedAtMs: nowMs,
+					})
+				}
+			}
+		}
+	}
 	for abbr, list := range d.phraseMap {
 		for _, content := range list {
 			out = append(out, DeltaOp{
@@ -206,7 +304,7 @@ func (d *Dictionary) ExportFullSnapshot(excludeWubi bool) ([]DeltaOp, int64) {
 			})
 		}
 	}
-	return out, d.syncSeq
+	return mergeExportOps(out), d.syncSeq
 }
 
 // MergeDelta 合并来自局域网手机端的增量词频与自定义短语（CRDT max(bonus) + LWW 墓碑）。

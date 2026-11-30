@@ -370,11 +370,22 @@ class PinyinEngine(
                 return pyRes.copy(t9Syllables = sylList, composingDisplay = locked)
             }
             val res = ArrayList<Candidate>()
-            dict.lookupPinyin(locked, 6).forEach { e ->
-                res.add(Candidate(e.word, locked, "t9", e.weight.toDouble() + 2000.0))
+            val lockedUser = userStore.getUserFreqs("pinyin", locked).associateBy { it.word }
+            dict.lookupPinyin(locked, 8).forEach { e ->
+                val ub = lockedUser[e.word]?.let { userStore.effectiveBonus(it) } ?: 0.0
+                res.add(Candidate(e.word, locked, "t9", e.weight.toDouble() + ub + 2000.0))
             }
+            for ((w, item) in lockedUser) {
+                res.add(Candidate(w, locked, "t9", 8000.0 + userStore.effectiveBonus(item) + 2000.0))
+            }
+            val t9UserMap = userStore.getUserFreqsByT9(digits).associateBy { it.item.word }
             dict.lookupT9(digits, 12).forEach { e ->
-                res.add(Candidate(e.word, digits, "t9", e.weight.toDouble()))
+                val u = t9UserMap[e.word]
+                val ub = u?.let { userStore.effectiveBonus(it.item) } ?: 0.0
+                res.add(Candidate(e.word, u?.code ?: digits, "t9", e.weight.toDouble() + ub))
+            }
+            for (u in t9UserMap.values) {
+                res.add(Candidate(u.item.word, u.code, "t9", 8000.0 + userStore.effectiveBonus(u.item)))
             }
             return EngineResult(
                 candidates = res.distinctBy { it.text }.sortedByDescending { it.score }.take(24),
@@ -389,18 +400,28 @@ class PinyinEngine(
             if (prev == null || c.score > prev.score) resMap[c.text] = c
         }
 
-        // 九宫格 T9 模糊音展开：74 -> si/shi(744)，526 -> lan/nan(626)
-        val t9Variants = FuzzyPinyin.expandT9Digits(digits, fuzzyEnabled, fuzzyRules, 12)
+        // 九宫格 T9 模糊音展开（接入同步用户词频与自定义短语）：74 -> si/shi(744)，26986 -> anzuo/anzhuo(269486)
+        val t9Variants = FuzzyPinyin.expandT9Digits(digits, fuzzyEnabled, fuzzyRules, 16)
         for ((t9Key, t9W) in t9Variants) {
             val isExact = t9W >= 0.99
-            dict.lookupT9(t9Key, if (isExact) 15 else 8).forEach { e ->
-                putBest(Candidate(e.word, t9Key, "t9", e.weight.toDouble() * t9W + T9_BASE_BONUS))
+            userStore.queryPhrasesByT9(t9Key).forEach(::putBest)
+            val t9Users = userStore.getUserFreqsByT9(t9Key)
+            val userMap = t9Users.associateBy { it.item.word }
+            dict.lookupT9(t9Key, if (isExact) 18 else 10).forEach { e ->
+                val u = userMap[e.word]
+                val uBonus = u?.let { userStore.effectiveBonus(it.item) } ?: 0.0
+                putBest(Candidate(e.word, u?.code ?: t9Key, "t9", (e.weight.toDouble() + uBonus) * t9W + T9_BASE_BONUS))
+            }
+            for (u in t9Users) {
+                putBest(Candidate(u.item.word, u.code, "t9", (8000.0 + userStore.effectiveBonus(u.item)) * t9W + T9_BASE_BONUS))
             }
         }
 
-        if (digits.length >= 4 && resMap.size < 6) {
+        if (digits.length >= 4) {
             composeT9Sentence(digits)?.let { (sentence, score) ->
-                putBest(Candidate(sentence, digits, "t9", 12000.0 + score * 0.08, "整句", composed = true))
+                if (!resMap.containsKey(sentence)) {
+                    putBest(Candidate(sentence, digits, "t9", 12000.0 + score * 0.08, "整句", composed = true))
+                }
             }
         }
 
@@ -410,11 +431,13 @@ class PinyinEngine(
             }
         }
 
-        // 左侧音节同步做模糊音展开
+        // 左侧音节同步做模糊音展开并叠加用户词频
         sylList.take(3).forEach { syl ->
             FuzzyPinyin.expandSyllable(syl, fuzzyEnabled, fuzzyRules).take(4).forEach { fv ->
+                val sylUser = userStore.getUserFreqs("pinyin", fv.fullKey).associateBy { it.word }
                 dict.lookupPinyin(fv.fullKey, 4).forEach { e ->
-                    putBest(Candidate(e.word, fv.fullKey, "t9", e.weight * 0.5 * fv.weight))
+                    val ub = sylUser[e.word]?.let { userStore.effectiveBonus(it) } ?: 0.0
+                    putBest(Candidate(e.word, fv.fullKey, "t9", (e.weight + ub) * 0.5 * fv.weight))
                 }
             }
         }
@@ -427,6 +450,28 @@ class PinyinEngine(
             }
         }
         return EngineResult(candidates = sorted, t9Syllables = sylList, composingDisplay = raw)
+    }
+
+    private fun bestForPinyinKey(key: String, weightScale: Double): Pair<String, Double>? {
+        val userMap = userStore.getUserFreqs("pinyin", key).associateBy { it.word }
+        var bestWord: String? = null
+        var bestScore = -1.0
+        for (e in dict.lookupPinyin(key, 6)) {
+            val ub = userMap[e.word]?.let { userStore.effectiveBonus(it) } ?: 0.0
+            val sc = (e.weight.toDouble() + ub) * weightScale
+            if (sc > bestScore) {
+                bestScore = sc
+                bestWord = e.word
+            }
+        }
+        for ((w, item) in userMap) {
+            val sc = (3000.0 + userStore.effectiveBonus(item)) * weightScale
+            if (sc > bestScore) {
+                bestScore = sc
+                bestWord = w
+            }
+        }
+        return bestWord?.let { it to bestScore }
     }
 
     private fun composeSentence(syls: List<String>): Pair<String, Double>? {
@@ -445,20 +490,19 @@ class PinyinEngine(
                 var bestWord: String? = null
                 var bestWeight = -1.0
 
-                dict.lookupPinyin(rawKey, 1).firstOrNull()?.let {
-                    bestWord = it.word
-                    bestWeight = it.weight.toDouble()
+                bestForPinyinKey(rawKey, 1.0)?.let { (w, sc) ->
+                    bestWord = w
+                    bestWeight = sc
                 }
-                // 整句 DP 同步接入模糊音变体查找，否则「我是南方人」会被拼成「我司蓝放人」
+                // 整句 DP 同步接入模糊音变体与同步用户词频，否则「我是南方人」或高频单字会被压制
                 if (fuzzyEnabled) {
                     val fuzzyVars = FuzzyPinyin.expandQuery(subSyls.joinToString("'"), true, fuzzyRules, 6)
                     for (fv in fuzzyVars) {
                         if (fv.fullKey == rawKey) continue
-                        val hit = dict.lookupPinyin(fv.fullKey, 1).firstOrNull() ?: continue
-                        val w = hit.weight * fv.weight
-                        if (w > bestWeight) {
-                            bestWeight = w
-                            bestWord = hit.word
+                        val hit = bestForPinyinKey(fv.fullKey, fv.weight) ?: continue
+                        if (hit.second > bestWeight) {
+                            bestWeight = hit.second
+                            bestWord = hit.first
                         }
                     }
                 }
@@ -493,11 +537,36 @@ class PinyinEngine(
             val maxLen = minOf(8, n - i)
             for (len in maxLen downTo 1) {
                 val sub = digits.substring(i, i + len)
-                val top = dict.lookupT9(sub, 1).firstOrNull() ?: continue
-                val nextScore = dpScore[i] + top.weight + len * 800.0
+                val t9Vars = if (fuzzyEnabled) {
+                    FuzzyPinyin.expandT9Digits(sub, true, fuzzyRules, 6)
+                } else {
+                    listOf(sub to 1.0)
+                }
+                var bestWord: String? = null
+                var bestWeight = -1.0
+                for ((vk, vw) in t9Vars) {
+                    val userMap = userStore.getUserFreqsByT9(vk).associateBy { it.item.word }
+                    for (e in dict.lookupT9(vk, 4)) {
+                        val ub = userMap[e.word]?.let { userStore.effectiveBonus(it.item) } ?: 0.0
+                        val sc = (e.weight.toDouble() + ub) * vw
+                        if (sc > bestWeight) {
+                            bestWeight = sc
+                            bestWord = e.word
+                        }
+                    }
+                    for (u in userMap.values) {
+                        val sc = (3000.0 + userStore.effectiveBonus(u.item)) * vw
+                        if (sc > bestWeight) {
+                            bestWeight = sc
+                            bestWord = u.item.word
+                        }
+                    }
+                }
+                val word = bestWord ?: continue
+                val nextScore = dpScore[i] + bestWeight + len * 800.0
                 if (nextScore > dpScore[i + len]) {
                     dpScore[i + len] = nextScore
-                    dpText[i + len] = dpText[i] + top.word
+                    dpText[i + len] = dpText[i] + word
                 }
             }
         }

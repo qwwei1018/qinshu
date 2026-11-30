@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"qinshu/internal/config"
 )
 
 func setupTestDict(t *testing.T) (*Dictionary, string) {
@@ -162,4 +164,59 @@ func TestDynamicFrequencySmartPromotionAndPersistence(t *testing.T) {
 	if len(recheck) == 0 || recheck[0].Text != target {
 		t.Fatalf("expected persisted #1 %q after reload, got %+v", target, recheck[:3])
 	}
+}
+
+func TestAnzuoFuzzyDirectMatch(t *testing.T) {
+	d, _ := setupTestDict(t)
+	cands := d.QueryPinyin("anzuo", true, config.DefaultFuzzyRules(), false, 10)
+	if len(cands) == 0 || cands[0].Text != "安卓" {
+		t.Fatalf("expected '安卓' as #1 for fuzzy 'anzuo', got %+v", cands)
+	}
+}
+
+func TestWubiMultiCharProjectsToPinyinSync(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "wubi86.txt"), []byte("a 工\npvhj 安卓\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pinyin.txt"), []byte("安\tan\t2441\n卓\tzhuo\t1880\n工\tgong\t2000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "english.txt"), []byte("android\t1000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "phrases.txt"), []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d := NewWithUserDir(dir, dir)
+	d.BoostWordBy("wubi", "pvhj", "安卓", 6000)
+	d.BoostWordBy("wubi", "a", "工", 2000)
+
+	if !d.HasSyncableData() {
+		t.Fatal("expected HasSyncableData() to be true when multi-char wubi entry exists")
+	}
+
+	checkOps := func(label string, ops []DeltaOp) {
+		foundProjected := false
+		for _, op := range ops {
+			if op.Source == "wubi" {
+				t.Fatalf("%s: wubi source must not be exported to Android: %+v", label, op)
+			}
+			if op.Word == "工" {
+				t.Fatalf("%s: single-char wubi word should not be projected: %+v", label, op)
+			}
+			if op.Kind == "freq" && op.Source == "pinyin" && op.Code == "anzhuo" && op.Word == "安卓" && op.Bonus == 6000 {
+				foundProjected = true
+			}
+		}
+		if !foundProjected {
+			t.Fatalf("%s: expected projected pinyin op (anzhuo -> 安卓), got %+v", label, ops)
+		}
+	}
+
+	snapOps, _ := d.ExportFullSnapshot(true)
+	checkOps("snapshot", snapOps)
+	deltaOps, _ := d.ExportDelta(0, true)
+	checkOps("delta", deltaOps)
 }

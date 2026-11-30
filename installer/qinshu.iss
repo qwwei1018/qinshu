@@ -1,8 +1,8 @@
-﻿#ifndef MyAppVersion
-  #define MyAppVersion "2.0.5"
+#ifndef MyAppVersion
+  #define MyAppVersion "2.0.6"
 #endif
 #ifndef MyAppTag
-  #define MyAppTag "v2.0.5"
+  #define MyAppTag "v2.0.6"
 #endif
 #ifndef DistDir
   #define DistDir "..\dist\Qin书"
@@ -96,3 +96,4 @@ begin
     DeleteFile(ExpandConstant('{app}\Qin书.exe.old.*'));
   end;
 end;
+

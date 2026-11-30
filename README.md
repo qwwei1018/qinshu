@@ -17,10 +17,10 @@
 
 ## 下载与安装（Releases）
 
-1. **推荐（一键安装 / 无损覆盖升级）**：前往本仓库 [Releases](https://github.com/qwwei1018/qinshu/releases) 下载单文件安装包 **`QinShu-Setup-v2.0.5.exe`** 并双击安装；
+1. **推荐（一键安装 / 无损覆盖升级）**：前往本仓库 [Releases](https://github.com/qwwei1018/qinshu/releases) 下载单文件安装包 **`QinShu-Setup-v2.0.6.exe`** 并双击安装；
    - 自动关闭旧进程并安全替换被占用的程序/DLL、注册 x64/x86 TSF、配置开机自启与局域网同步防火墙规则并自动启动。
    - **个人词频、自定义短语与局域网配对码独立保存在 `%APPDATA%\QinShu\data`**，覆盖升级或卸载重装永不丢失；今后还可直接在悬浮状态栏右键点击 **「检查更新」** 实现一键静默升级。
-2. **绿色压缩包方式**：也可下载 `QinShu-IME-TSF-Win11-Full-v2.0.5.zip` 解压后双击 **`安装_Qin书TSF.bat`**。
+2. **绿色压缩包方式**：也可下载 `QinShu-IME-TSF-Win11-Full-v2.0.6.zip` 解压后双击 **`安装_Qin书TSF.bat`**。
 3. 按 **`Win + Space`** 切换到 **「Qin书」** 即可开始输入；如需卸载，可在 Windows「设置 → 应用」中卸载或运行 `卸载_Qin书TSF.bat`。
 
 > [!TIP]
@@ -61,6 +61,10 @@
 
 ## 版本记录
 
+- **v2.0.6**
+  - 补全内置共享拼音词库中缺失的高频现代词条（`安卓`、`鸿蒙`、`小红书`、`高德`、`配对码`、`九宫格` 等），修复 `anzuo` 模糊匹配落入单字拼凑的问题；
+  - 桌面端同步导出（`ExportDelta` / `ExportFullSnapshot`）支持将电脑五笔打熟的 2~6 字中文词自动派生为 `pinyin` 全拼词频同步至手机端，同时继续严格保护桌面端五笔词频不被手机端覆盖；
+  - 同步更新 Android `v1.1.11`：九宫格 T9 与 26 键整句模式全面接入同步用户词频、自定义短语与模糊音展开。
 - **v2.0.5**
   - 新增单文件一键安装/覆盖升级程序 `QinShu-Setup-vX.Y.Z.exe`（基于 Inno Setup，自动安全替换被占用进程/DLL、注册 x64/x86 TSF、放行局域网防火墙并自动重启服务）；
   - 个人词频（`user_dict.json`）、自定义短语（`phrases.txt`）、配置文件（`config.json`）及同步日志（`sync_oplog.jsonl` / `lan_sync_peers.json`）彻底分离至 `%APPDATA%\QinShu\data`，首次升级自动无损迁移旧数据，覆盖升级与卸载重装永不丢失词库；

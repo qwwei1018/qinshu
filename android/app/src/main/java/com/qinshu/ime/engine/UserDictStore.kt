@@ -27,9 +27,16 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         val pinned: Boolean,
     )
 
+    data class T9FreqItem(
+        val code: String,
+        val item: FreqItem,
+    )
+
     // 有界 LRU 缓存（最多缓存 512 个高频 code 桶，约 < 300 KB RAM），支持 onTrimMemory 一键清空
     private val cache = LruCache<String, List<FreqItem>>(512)
     private val phraseMap = LinkedHashMap<String, MutableList<String>>()
+    @Volatile
+    private var t9UserIndex: Map<String, List<T9FreqItem>>? = null
     private val zhWeekdays = arrayOf("星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六")
 
     init {
@@ -120,6 +127,72 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     fun trimCache() {
         cache.evictAll()
+        t9UserIndex = null
+    }
+
+    @Synchronized
+    private fun ensureT9UserIndex(): Map<String, List<T9FreqItem>> {
+        t9UserIndex?.let { return it }
+        val grouped = HashMap<String, HashMap<String, T9FreqItem>>(128)
+        readableDatabase.rawQuery(
+            "SELECT code, word, bonus, last_used_ms, pinned FROM user_freq WHERE source='pinyin' AND deleted=0",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val code = c.getString(0).lowercase().trim()
+                val word = c.getString(1)
+                if (code.isEmpty() || word.isEmpty()) continue
+                val isDigits = code.all { it in '2'..'9' }
+                val t9Key = if (isDigits) code else FuzzyPinyin.stringToT9(code)
+                if (t9Key.isEmpty()) continue
+                val item = FreqItem(
+                    word = word,
+                    bonus = c.getInt(2),
+                    lastUsedMs = c.getLong(3),
+                    pinned = c.getInt(4) != 0,
+                )
+                val bucket = grouped.getOrPut(t9Key) { HashMap() }
+                val prev = bucket[word]
+                val better = prev == null ||
+                    item.bonus > prev.item.bonus ||
+                    (item.bonus == prev.item.bonus && !isDigits && prev.code.all { it in '2'..'9' })
+                if (better) {
+                    bucket[word] = T9FreqItem(code = code, item = item)
+                }
+            }
+        }
+        val built = HashMap<String, List<T9FreqItem>>(grouped.size)
+        for ((k, bucket) in grouped) {
+            built[k] = bucket.values
+                .sortedWith(compareByDescending<T9FreqItem> { it.item.pinned }.thenByDescending { it.item.bonus })
+                .take(20)
+        }
+        t9UserIndex = built
+        return built
+    }
+
+    fun getUserFreqsByT9(t9Key: String): List<T9FreqItem> =
+        if (t9Key.isEmpty()) emptyList() else ensureT9UserIndex()[t9Key].orEmpty()
+
+    fun queryPhrasesByT9(t9Key: String): List<Candidate> {
+        if (t9Key.length < 2) return emptyList()
+        val out = ArrayList<Candidate>()
+        for ((abbr, list) in phraseMap) {
+            if (FuzzyPinyin.stringToT9(abbr) == t9Key) {
+                list.forEachIndexed { idx, tpl ->
+                    out.add(
+                        Candidate(
+                            text = expandPhraseVars(tpl),
+                            code = abbr,
+                            source = "phrase",
+                            score = 38000.0 - idx * 20,
+                            hint = "短语",
+                        ),
+                    )
+                }
+            }
+        }
+        return out
     }
 
     fun getUserFreqs(source: String, code: String): List<FreqItem> {
@@ -199,6 +272,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         }
         db.insertWithOnConflict("user_freq", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         cache.remove("$source:$ck")
+        t9UserIndex = null
     }
 
     fun deleteUserWord(source: String, code: String, word: String) {
@@ -217,6 +291,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         }
         db.insertWithOnConflict("user_freq", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         cache.remove("$source:$ck")
+        t9UserIndex = null
     }
 
     private fun upsertBonus(source: String, ck: String, word: String, delta: Int) {
@@ -247,6 +322,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         }
         db.insertWithOnConflict("user_freq", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         cache.remove("$source:$ck")
+        t9UserIndex = null
     }
 
     // =========================================================================
@@ -455,6 +531,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             db.endTransaction()
         }
         cache.evictAll()
+        t9UserIndex = null
         if (phraseTouched) loadPhrasesFromDb()
         return applied
     }
@@ -511,6 +588,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             db.endTransaction()
         }
         cache.evictAll()
+        t9UserIndex = null
         return imported
     }
 

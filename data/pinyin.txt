@@ -361442,3 +361442,14 @@
 做做做	zuo zuo zuo	100
 嘬嘬嘬	zuo zuo zuo	100
 坐坐坐	zuo zuo zuo	100
+安卓	an zhuo	3200
+鸿蒙	hong meng	2800
+小红书	xiao hong shu	2600
+高德	gao de	2500
+飞书	fei shu	2400
+钉钉	ding ding	2400
+豆包	dou bao	2200
+配对码	pei dui ma	2400
+九宫格	jiu gong ge	2400
+网约车	wang yue che	2200
+固态硬盘	gu tai ying pan	2200
