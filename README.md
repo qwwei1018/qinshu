@@ -17,10 +17,10 @@
 
 ## 下载与安装（Releases）
 
-1. **推荐（一键安装 / 无损覆盖升级）**：前往本仓库 [Releases](https://github.com/qwwei1018/qinshu/releases) 下载单文件安装包 **`QinShu-Setup-v2.0.6.exe`** 并双击安装；
+1. **推荐（一键安装 / 无损覆盖升级）**：前往本仓库 [Releases](https://github.com/qwwei1018/qinshu/releases) 下载单文件安装包 **`QinShu-Setup-v2.0.7.exe`** 并双击安装；
    - 自动关闭旧进程并安全替换被占用的程序/DLL、注册 x64/x86 TSF、配置开机自启与局域网同步防火墙规则并自动启动。
    - **个人词频、自定义短语与局域网配对码独立保存在 `%APPDATA%\QinShu\data`**，覆盖升级或卸载重装永不丢失；今后还可直接在悬浮状态栏右键点击 **「检查更新」** 实现一键静默升级。
-2. **绿色压缩包方式**：也可下载 `QinShu-IME-TSF-Win11-Full-v2.0.6.zip` 解压后双击 **`安装_Qin书TSF.bat`**。
+2. **绿色压缩包方式**：也可下载 `QinShu-IME-TSF-Win11-Full-v2.0.7.zip` 解压后双击 **`安装_Qin书TSF.bat`**。
 3. 按 **`Win + Space`** 切换到 **「Qin书」** 即可开始输入；如需卸载，可在 Windows「设置 → 应用」中卸载或运行 `卸载_Qin书TSF.bat`。
 
 > [!TIP]
@@ -61,6 +61,8 @@
 
 ## 版本记录
 
+- **v2.0.7**
+  - 修复 Inno Setup 安装脚本 `GetDateTimeString` 参数类型不匹配导致占用 DLL 改名兜底时报错 `Type Mismatch` 的问题，并新增 `[InstallDelete]` 自动清理历史 `.old.*` 备份文件。
 - **v2.0.6**
   - 补全内置共享拼音词库中缺失的高频现代词条（`安卓`、`鸿蒙`、`小红书`、`高德`、`配对码`、`九宫格` 等），修复 `anzuo` 模糊匹配落入单字拼凑的问题；
   - 桌面端同步导出（`ExportDelta` / `ExportFullSnapshot`）支持将电脑五笔打熟的 2~6 字中文词自动派生为 `pinyin` 全拼词频同步至手机端，同时继续严格保护桌面端五笔词频不被手机端覆盖；

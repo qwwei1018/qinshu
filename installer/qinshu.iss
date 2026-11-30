@@ -1,8 +1,8 @@
-#ifndef MyAppVersion
-  #define MyAppVersion "2.0.6"
+﻿#ifndef MyAppVersion
+  #define MyAppVersion "2.0.7"
 #endif
 #ifndef MyAppTag
-  #define MyAppTag "v2.0.6"
+  #define MyAppTag "v2.0.7"
 #endif
 #ifndef DistDir
   #define DistDir "..\dist\Qin书"
@@ -32,6 +32,9 @@ CloseApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[InstallDelete]
+Type: files; Name: "{app}\*.old.*"
 
 [Files]
 Source: "{#DistDir}\Qin书.exe"; DestDir: "{app}"; Flags: ignoreversion restartreplace
@@ -75,7 +78,7 @@ begin
     Exit;
   if DeleteFile(FilePath) then
     Exit;
-  BackupPath := FilePath + '.old.' + GetDateTimeString('yyyymmddhhnnss', '', '');
+  BackupPath := FilePath + '.old.' + GetDateTimeString('yyyymmddhhnnss', #0, #0);
   RenameFile(FilePath, BackupPath);
 end;
 
@@ -93,7 +96,6 @@ begin
     UnlockFileIfLocked(ExpandConstant('{app}\Qin书.exe'));
     UnlockFileIfLocked(ExpandConstant('{app}\QinShuTSF_x64.dll'));
     UnlockFileIfLocked(ExpandConstant('{app}\QinShuTSF_x86.dll'));
-    DeleteFile(ExpandConstant('{app}\Qin书.exe.old.*'));
   end;
 end;
 
