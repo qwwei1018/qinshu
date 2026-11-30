@@ -191,7 +191,7 @@ func (d *Dictionary) SyncSeq() int64 {
 func (d *Dictionary) HasSyncableData() bool {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	for _, secName := range []string{"pinyin", "english", "phrase", "command"} {
+	for _, secName := range []string{"pinyin", "english", "phrase", "command", "bigram"} {
 		for _, bucket := range d.userFreq[secName] {
 			if len(bucket) > 0 {
 				return true
@@ -253,7 +253,7 @@ func (d *Dictionary) ExportFullSnapshot(excludeWubi bool) ([]DeltaOp, int64) {
 
 	nowMs := time.Now().UnixMilli()
 	out := make([]DeltaOp, 0, 256)
-	sections := []string{"pinyin", "english", "phrase", "command"}
+	sections := []string{"pinyin", "english", "phrase", "command", "bigram"}
 	if !excludeWubi {
 		sections = append([]string{"wubi"}, sections...)
 	}

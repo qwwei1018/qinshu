@@ -34,6 +34,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     // 有界 LRU 缓存（最多缓存 512 个高频 code 桶，约 < 300 KB RAM），支持 onTrimMemory 一键清空
     private val cache = LruCache<String, List<FreqItem>>(512)
+    private val wordPinyinCache = LruCache<String, String>(256)
     private val phraseMap = LinkedHashMap<String, MutableList<String>>()
     @Volatile
     private var t9UserIndex: Map<String, List<T9FreqItem>>? = null
@@ -127,6 +128,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     fun trimCache() {
         cache.evictAll()
+        wordPinyinCache.evictAll()
         t9UserIndex = null
     }
 
@@ -243,6 +245,61 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         upsertBonus(source, ck, word, delta)
     }
 
+    fun isValidBigramWord(word: String): Boolean {
+        val w = word.trim()
+        if (w.length !in 1..4) return false
+        return w.all { it in '\u4E00'..'\u9FFF' }
+    }
+
+    fun recordBigram(prevWord: String, nextWord: String, delta: Int = 1800) {
+        val pw = prevWord.trim()
+        val nw = nextWord.trim()
+        if (!isValidBigramWord(pw) || !isValidBigramWord(nw)) return
+        if (pw.length + nw.length < 3) return
+        upsertBonus("bigram", pw, nw, delta)
+    }
+
+    fun recordBigrams(segments: List<String>) {
+        for (i in 0 until segments.size - 1) {
+            recordBigram(segments[i], segments[i + 1])
+        }
+    }
+
+    fun getBigrams(prevWord: String): List<FreqItem> {
+        val pw = prevWord.trim()
+        return if (pw.isEmpty()) emptyList() else getUserFreqs("bigram", pw)
+    }
+
+    fun getBigramBonus(prevWord: String, nextWord: String): Double {
+        val pw = prevWord.trim()
+        val nw = nextWord.trim()
+        if (pw.isEmpty() || nw.isEmpty()) return 0.0
+        val item = getUserFreqs("bigram", pw).firstOrNull { it.word == nw } ?: return 0.0
+        return 2200.0 + effectiveBonus(item) * 0.65
+    }
+
+    fun findUserPinyinCode(word: String): String? {
+        val w = word.trim()
+        if (w.isEmpty()) return null
+        wordPinyinCache.get(w)?.let { cached ->
+            return cached.ifEmpty { null }
+        }
+        var found: String? = null
+        readableDatabase.rawQuery(
+            "SELECT code FROM user_freq WHERE source='pinyin' AND word=? AND deleted=0 ORDER BY bonus DESC LIMIT 1",
+            arrayOf(w),
+        ).use { c ->
+            if (c.moveToFirst()) {
+                val code = c.getString(0)?.lowercase()?.trim().orEmpty()
+                if (code.isNotEmpty() && code.all { it in 'a'..'z' }) {
+                    found = code
+                }
+            }
+        }
+        wordPinyinCache.put(w, found.orEmpty())
+        return found
+    }
+
     /** 生词自动学习：把未入库的英文手打词按前 2-4 字母前缀与全词索引写入本地动态词频库 */
     fun learnEnglishWord(word: String) {
         val clean = word.trim().lowercase()
@@ -272,6 +329,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         }
         db.insertWithOnConflict("user_freq", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         cache.remove("$source:$ck")
+        if (source == "pinyin") wordPinyinCache.remove(word)
         t9UserIndex = null
     }
 
@@ -291,6 +349,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         }
         db.insertWithOnConflict("user_freq", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         cache.remove("$source:$ck")
+        if (source == "pinyin") wordPinyinCache.remove(word)
         t9UserIndex = null
     }
 
@@ -322,6 +381,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         }
         db.insertWithOnConflict("user_freq", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         cache.remove("$source:$ck")
+        if (source == "pinyin") wordPinyinCache.remove(word)
         t9UserIndex = null
     }
 
@@ -437,7 +497,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 when (kind) {
                     "freq" -> {
                         val src = obj.optString("source", "")
-                        if (src !in setOf("pinyin", "english", "phrase", "command")) continue
+                        if (src !in setOf("pinyin", "english", "phrase", "command", "bigram")) continue
                         val remoteBonus = obj.optInt("bonus", 0).coerceIn(0, MAX_USER_BONUS)
                         val remotePinned = if (obj.optBoolean("pinned", false)) 1 else 0
 
@@ -531,6 +591,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             db.endTransaction()
         }
         cache.evictAll()
+        wordPinyinCache.evictAll()
         t9UserIndex = null
         if (phraseTouched) loadPhrasesFromDb()
         return applied
@@ -560,7 +621,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         val db = writableDatabase
         db.beginTransaction()
         try {
-            for (source in arrayOf("pinyin", "english", "phrase", "command")) {
+            for (source in arrayOf("pinyin", "english", "phrase", "command", "bigram")) {
                 val sec = root.optJSONObject(source) ?: continue
                 val codes = sec.keys()
                 while (codes.hasNext()) {
@@ -588,6 +649,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             db.endTransaction()
         }
         cache.evictAll()
+        wordPinyinCache.evictAll()
         t9UserIndex = null
         return imported
     }
@@ -599,6 +661,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             "english" to JSONObject(),
             "phrase" to JSONObject(),
             "command" to JSONObject(),
+            "bigram" to JSONObject(),
         )
         readableDatabase.rawQuery("SELECT source, code, word, bonus FROM user_freq", null).use { c ->
             while (c.moveToNext()) {

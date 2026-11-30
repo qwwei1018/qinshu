@@ -280,7 +280,6 @@ func TestSmartEmailAndURLRecognition(t *testing.T) {
 	}
 }
 
-
 func TestEnglishModeSmartCompletionEmailAndURL(t *testing.T) {
 	eng, _ := setupTestEngine(t)
 	eng.SetInputMode(config.ModeMixed)
@@ -457,5 +456,80 @@ func TestSmartCandidatePromotionAndFPBehavior(t *testing.T) {
 	vs = eng.GetViewState()
 	if vs.PageCandidates[0].Text != page3Word {
 		t.Fatalf("expected %q to reach #1 after 2nd selection, got #1=%q", page3Word, vs.PageCandidates[0].Text)
+	}
+}
+
+func TestSequentialAndPredictedCommitLearnsBigram(t *testing.T) {
+	// 场景 1：连续独立上屏「盘中」+「监控」，应学成词对搭配，下次输半途直接置顶「盘中监控」
+	eng1, _ := setupTestEngine(t)
+	eng1.SetInputMode(config.ModePinyin)
+	eng1.Config.SetAllFuzzy(true)
+
+	typeSeq(eng1, "panzhong")
+	vs1 := eng1.GetViewState()
+	idxPZ := -1
+	for i, c := range vs1.PageCandidates {
+		if c.Text == "盘中" {
+			idxPZ = i
+			break
+		}
+	}
+	if idxPZ < 0 {
+		t.Fatalf("expected '盘中' on page 1 for panzhong, got %+v", vs1.PageCandidates)
+	}
+	eng1.SelectCandidate(idxPZ)
+
+	typeSeq(eng1, "jiankong")
+	vs2 := eng1.GetViewState()
+	idxJK := -1
+	for i, c := range vs2.PageCandidates {
+		if c.Text == "监控" {
+			idxJK = i
+			break
+		}
+	}
+	if idxJK < 0 {
+		t.Fatalf("expected '监控' on page 1 for jiankong, got %+v", vs2.PageCandidates)
+	}
+	eng1.SelectCandidate(idxJK)
+
+	typeSeq(eng1, "panzhonjiank")
+	vs3 := eng1.GetViewState()
+	if len(vs3.PageCandidates) == 0 || vs3.PageCandidates[0].Text != "盘中监控" {
+		t.Fatalf("after sequential commit, expected #1='盘中监控' for panzhonjiank, got %+v", vs3.PageCandidates)
+	}
+
+	// 场景 2：在未学习过的情况下输入 panzhonjiank 并直接点选联想候选「盘中监控」，
+	// 应记录词对搭配而不把残缺编码 'panzhonjiank' 写入 userFreq["pinyin"]。
+	eng2, _ := setupTestEngine(t)
+	eng2.SetInputMode(config.ModePinyin)
+	eng2.Config.SetAllFuzzy(true)
+
+	typeSeq(eng2, "panzhonjiank")
+	vsPred := eng2.GetViewState()
+	pickIdx := -1
+	for i, c := range vsPred.PageCandidates {
+		if c.Text == "盘中监控" {
+			pickIdx = i
+			break
+		}
+	}
+	if pickIdx < 0 {
+		t.Fatalf("expected '盘中监控' in predicted candidates for panzhonjiank, got %+v", vsPred.PageCandidates)
+	}
+	if got, ok := eng2.SelectCandidate(pickIdx); !ok || got != "盘中监控" {
+		t.Fatalf("expected SelectCandidate to commit '盘中监控', got %q ok=%v", got, ok)
+	}
+	if b := eng2.Dict.GetUserBonus("pinyin", "panzhonjiank", "盘中监控"); b != 0 {
+		t.Fatalf("expected half-typed code 'panzhonjiank' not to pollute pinyin userFreq, got bonus=%d", b)
+	}
+	if b := eng2.Dict.GetUserBonus("bigram", "盘中", "监控"); b <= 0 {
+		t.Fatalf("expected bigram '盘中 -> 监控' to be recorded, got bonus=%d", b)
+	}
+
+	typeSeq(eng2, "panzhonjiank")
+	vsAfter := eng2.GetViewState()
+	if len(vsAfter.PageCandidates) == 0 || vsAfter.PageCandidates[0].Text != "盘中监控" {
+		t.Fatalf("expected #1='盘中监控' after selecting predicted pair, got %+v", vsAfter.PageCandidates)
 	}
 }

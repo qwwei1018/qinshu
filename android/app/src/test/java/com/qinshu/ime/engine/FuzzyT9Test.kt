@@ -44,5 +44,17 @@ class FuzzyT9Test {
         val t9Jiankon = FuzzyPinyin.expandT9Digits("5426566", true, rules).map { it.first }
         assertTrue("expected 54265664 (jiankong) in $t9Jiankon", t9Jiankon.contains("54265664"))
     }
+
+    @Test
+    fun syllablesByPrefixContainsExpectedSuffixes() {
+        val kList = FuzzyPinyin.syllablesByPrefix["k"].orEmpty()
+        assertTrue("expected kang in $kList", kList.contains("kang"))
+        assertTrue("expected kong in $kList", kList.contains("kong"))
+
+        assertEquals(
+            listOf("kong", "kou"),
+            FuzzyPinyin.syllablesByPrefix["ko"].orEmpty(),
+        )
+    }
 }
 

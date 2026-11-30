@@ -107,6 +107,9 @@ var ValidSyllables = map[string]bool{
 // ValidSyllablePrefixes 预计算全部合法音节的前缀集合（用于识别如 zhon / shua 等未打完的尾音节）。
 var ValidSyllablePrefixes map[string]bool
 
+// SyllablesByPrefix 预计算前缀 -> 全部匹配的标准拼音音节有序列表（如 "ko" -> ["kong", "kou"]）。
+var SyllablesByPrefix map[string][]string
+
 // u/v 撮口呼容错映射（例如输入 celue 可匹配 策略 ce lve，输入 xiaolu 可匹配 效率 xiao lv）。
 var uvEquiv = map[string]string{
 	"lu":  "lv",
@@ -121,10 +124,16 @@ var uvEquiv = map[string]string{
 
 func init() {
 	ValidSyllablePrefixes = make(map[string]bool, 900)
+	SyllablesByPrefix = make(map[string][]string, 900)
 	for syl := range ValidSyllables {
 		for i := 1; i <= len(syl); i++ {
-			ValidSyllablePrefixes[syl[:i]] = true
+			pref := syl[:i]
+			ValidSyllablePrefixes[pref] = true
+			SyllablesByPrefix[pref] = append(SyllablesByPrefix[pref], syl)
 		}
+	}
+	for _, list := range SyllablesByPrefix {
+		sort.Strings(list)
 	}
 }
 

@@ -103,6 +103,8 @@ type Engine struct {
 	doubleQuoteOpen   bool
 	singleQuoteOpen   bool
 	lastCommittedRune rune
+	lastZhWord        string
+	lastZhTime        time.Time
 }
 
 // New 创建 Qin书 核心引擎。
@@ -139,6 +141,7 @@ func (e *Engine) ToggleLanguage() string {
 		committed = e.buffer
 		e.clearLocked()
 	}
+	e.lastZhWord = ""
 	if e.Config.Language == config.LangZh {
 		e.Config.Language = config.LangEn
 	} else {
@@ -298,10 +301,28 @@ func (e *Engine) selectCandidateLocked(indexInPage int) (string, bool) {
 		return "", false
 	}
 	cand := e.candidates[absIdx]
-	if cand.Composed && e.Config.AutoLearnPhrases {
-		e.Dict.AddUserWord("pinyin", cand.Code, cand.Text, 2200)
-	} else if e.Config.DynamicFrequency && (cand.Source == "wubi" || cand.Source == "pinyin" || cand.Source == "english" || cand.Source == "phrase" || cand.Source == "command") {
-		e.Dict.BoostSelection(cand.Source, cand.Code, cand.Text, absIdx, e.Config.PageSize)
+	if len(cand.Segments) >= 2 {
+		e.Dict.RecordBigrams(cand.Segments)
+		if cand.Composed && e.Config.AutoLearnPhrases {
+			e.Dict.AddUserWord("pinyin", cand.Code, cand.Text, 2200)
+		}
+		e.lastZhWord = cand.Segments[len(cand.Segments)-1]
+		e.lastZhTime = time.Now()
+	} else {
+		if cand.Composed && e.Config.AutoLearnPhrases {
+			e.Dict.AddUserWord("pinyin", cand.Code, cand.Text, 2200)
+		} else if e.Config.DynamicFrequency && (cand.Source == "wubi" || cand.Source == "pinyin" || cand.Source == "english" || cand.Source == "phrase" || cand.Source == "command") {
+			e.Dict.BoostSelection(cand.Source, cand.Code, cand.Text, absIdx, e.Config.PageSize)
+		}
+		if (cand.Source == "pinyin" || cand.Source == "wubi") && dict.IsValidBigramWord(cand.Text) {
+			if e.lastZhWord != "" && time.Since(e.lastZhTime) <= 15*time.Second {
+				e.Dict.RecordBigram(e.lastZhWord, cand.Text)
+			}
+			e.lastZhWord = cand.Text
+			e.lastZhTime = time.Now()
+		} else {
+			e.lastZhWord = ""
+		}
 	}
 	text := cand.Text
 	runes := []rune(text)
@@ -595,6 +616,7 @@ func (e *Engine) refreshCandidatesLocked() {
 }
 
 func (e *Engine) commitPunctuationLocked(ch rune) string {
+	e.lastZhWord = ""
 	if !e.Config.ChinesePunctuation {
 		e.lastCommittedRune = ch
 		return string(ch)
@@ -721,6 +743,7 @@ func (e *Engine) HandleKey(keyName string, ch rune, ctrl, alt, shift bool) Actio
 			if len(raw) > 0 {
 				e.lastCommittedRune = rune(raw[len(raw)-1])
 			}
+			e.lastZhWord = ""
 			e.clearLocked()
 			return Action{Handled: true, CommitText: raw, UpdateUI: true}
 
@@ -965,6 +988,7 @@ func (e *Engine) HandleKey(keyName string, ch rune, ctrl, alt, shift bool) Actio
 
 	if ch != 0 && e.buffer == "" {
 		e.lastCommittedRune = ch
+		e.lastZhWord = ""
 	}
 	return Action{Handled: false}
 }
@@ -1007,6 +1031,7 @@ func (e *Engine) handleEnglishModeKeyLocked(keyName string, ch rune) Action {
 		if len(raw) > 0 {
 			e.lastCommittedRune = rune(raw[len(raw)-1])
 		}
+		e.lastZhWord = ""
 		e.clearLocked()
 		return Action{Handled: true, CommitText: raw, UpdateUI: true}
 

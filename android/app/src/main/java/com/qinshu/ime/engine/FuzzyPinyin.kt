@@ -81,6 +81,18 @@ object FuzzyPinyin {
         }
     }
 
+    /** 预计算前缀 -> 全部匹配的标准拼音音节有序列表（如 "ko" -> ["kong", "kou"]） */
+    val syllablesByPrefix: Map<String, List<String>> by lazy {
+        val m = HashMap<String, MutableList<String>>(900)
+        for (syl in validSyllables) {
+            for (i in 1..syl.length) {
+                m.getOrPut(syl.substring(0, i)) { ArrayList() }.add(syl)
+            }
+        }
+        m.values.forEach { it.sort() }
+        m
+    }
+
     /** 预计算九宫格 T9 数字串 -> 所有合法单音节列表（用于九宫格音节格解码与左侧音节锁词栏） */
     val t9ToSyllables: Map<String, List<String>> by lazy {
         val m = HashMap<String, MutableList<String>>(256)

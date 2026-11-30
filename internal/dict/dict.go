@@ -25,6 +25,7 @@ type Candidate struct {
 	Score    float64
 	Hint     string // 反查提示，例如 "五:khlg"、"拼:zhong"、"短语"
 	Composed bool   // 是否由多词动态拼接的整句候选
+	Segments []string
 }
 
 // Stats 词库统计信息。
@@ -119,6 +120,7 @@ func NewWithUserDir(systemDataDir, userDataDir string) *Dictionary {
 			"english": make(map[string]map[string]int),
 			"phrase":  make(map[string]map[string]int),
 			"command": make(map[string]map[string]int),
+			"bigram":  make(map[string]map[string]int),
 		},
 	}
 	d.Reload()
@@ -546,7 +548,7 @@ func (d *Dictionary) loadUserDict() {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return
 	}
-	for _, sec := range []string{"wubi", "pinyin", "english", "phrase", "command"} {
+	for _, sec := range []string{"wubi", "pinyin", "english", "phrase", "command", "bigram"} {
 		if parsed[sec] != nil {
 			d.userFreq[sec] = parsed[sec]
 		}
@@ -910,19 +912,133 @@ func (d *Dictionary) QueryWubi(code string, showHint bool, limit int) []Candidat
 	return out
 }
 
+// IsValidBigramWord 判断词条是否可作为词对搭配（1~4 个汉字）。
+func IsValidBigramWord(word string) bool {
+	w := strings.TrimSpace(word)
+	cnt := utf8.RuneCountInString(w)
+	if cnt < 1 || cnt > 4 {
+		return false
+	}
+	for _, r := range w {
+		if !unicode.Is(unicode.Han, r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidBigramPair(prevWord, nextWord string) bool {
+	pw := strings.TrimSpace(prevWord)
+	nw := strings.TrimSpace(nextWord)
+	if !IsValidBigramWord(pw) || !IsValidBigramWord(nw) {
+		return false
+	}
+	return utf8.RuneCountInString(pw)+utf8.RuneCountInString(nw) >= 3
+}
+
+// RecordBigram 记录一条「前词 -> 后词」个人词对搭配偏好，自动持久化并纳入局域网增量同步。
+func (d *Dictionary) RecordBigram(prevWord, nextWord string) {
+	if !isValidBigramPair(prevWord, nextWord) {
+		return
+	}
+	d.BoostWordBy("bigram", strings.TrimSpace(prevWord), strings.TrimSpace(nextWord), 1800)
+}
+
+// RecordBigrams 依次记录分段词串中每一对相邻词的搭配关联。
+func (d *Dictionary) RecordBigrams(segments []string) {
+	for i := 0; i+1 < len(segments); i++ {
+		d.RecordBigram(segments[i], segments[i+1])
+	}
+}
+
+func (d *Dictionary) bigramBonusLocked(prevWord, nextWord string) float64 {
+	if prevWord == "" || nextWord == "" {
+		return 0
+	}
+	sec := d.userFreq["bigram"]
+	if sec == nil {
+		return 0
+	}
+	b := sec[prevWord][nextWord]
+	if b <= 0 {
+		return 0
+	}
+	return 2200.0 + float64(b)*0.65
+}
+
+func (d *Dictionary) maxPrevBigramBonusLocked(prevWords map[string]bool, nextWord string) float64 {
+	best := 0.0
+	for pw := range prevWords {
+		if b := d.bigramBonusLocked(pw, nextWord); b > best {
+			best = b
+		}
+	}
+	return best
+}
+
+func (d *Dictionary) wordToInitialsLocked(word string) string {
+	runes := []rune(strings.TrimSpace(word))
+	if len(runes) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for _, r := range runes {
+		py := strings.ToLower(strings.TrimSpace(d.charToPinyin[string(r)]))
+		if py == "" || py[0] < 'a' || py[0] > 'z' {
+			return ""
+		}
+		sb.WriteByte(py[0])
+	}
+	return sb.String()
+}
+
+type wordScore struct {
+	word  string
+	score float64
+}
+
+type composedSentence struct {
+	text      string
+	segments  []string
+	score     float64
+	complete  bool
+	hasBigram bool
+}
+
 func isInitialToken(s string) bool {
 	return s == "zh" || s == "ch" || s == "sh" || (len(s) == 1 && s[0] >= 'a' && s[0] <= 'z' && !strings.ContainsRune("aeiouv", rune(s[0])))
 }
 
-// bestTrailingPrefixLocked 对连打尚未输完的尾部音节前缀（如 panzhongj / panzhongjiank）进行实时联想，
-// 仅在已有合法前导词之后调用，确保不干扰五笔 4 码输入。
-func (d *Dictionary) bestTrailingPrefixLocked(subSyls []string, fuzzyEnabled bool, fuzzyRules map[string]bool) (string, float64, bool) {
-	if len(subSyls) == 0 {
-		return "", 0, false
+func isCompleteSyllable(s string) bool {
+	return fuzzy.ValidSyllables[s] || (strings.HasSuffix(s, "on") && fuzzy.ValidSyllables[s+"g"])
+}
+
+func allCompleteSyllables(syls []string) bool {
+	for _, s := range syls {
+		if !isCompleteSyllable(s) {
+			return false
+		}
+	}
+	return len(syls) > 0
+}
+
+// topTrailingPrefixesLocked 对连打尚未输完的尾部音节前缀（如 panzhongj / panzhongjiank）
+// 通过精确音节前缀枚举返回 Top-K 联想候选，确保在已学搭配加分时不被字母序靠前的其它高频词截断。
+func (d *Dictionary) topTrailingPrefixesLocked(subSyls []string, prevWords map[string]bool, fuzzyEnabled bool, fuzzyRules map[string]bool, maxK int) []wordScore {
+	if len(subSyls) == 0 || maxK <= 0 {
+		return nil
 	}
 
-	bestWord := ""
-	bestScore := -1.0
+	bestByWord := make(map[string]float64)
+	addCandidate := func(w string, sc float64) {
+		if prev, ok := bestByWord[w]; !ok || sc > prev {
+			bestByWord[w] = sc
+		}
+	}
+
+	hasBigramTarget := func(w string) bool {
+		return d.maxPrevBigramBonusLocked(prevWords, w) > 0
+	}
 
 	// 1. 全声母简拼尾部（如 ["j", "k"] -> jiankong 监控）
 	if len(subSyls) >= 2 {
@@ -937,148 +1053,209 @@ func (d *Dictionary) bestTrailingPrefixLocked(subSyls []string, fuzzyEnabled boo
 			initKey := strings.Join(subSyls, "")
 			for _, iv := range fuzzy.ExpandInitials(initKey, fuzzyEnabled, fuzzyRules, 4) {
 				entries := d.pinyinInitialsMap[iv.FullKey]
-				maxAdd := len(entries)
-				if maxAdd > 8 {
-					maxAdd = 8
+				maxScan := len(entries)
+				if maxScan > 24 {
+					maxScan = 24
 				}
 				jpBucket := d.userFreq["pinyin"][iv.FullKey]
-				for _, e := range entries[:maxAdd] {
+				for idx, e := range entries[:maxScan] {
+					if idx >= 12 && !hasBigramTarget(e.word) {
+						continue
+					}
 					if utf8.RuneCountInString(e.word) != len(subSyls) {
 						continue
 					}
 					sc := (float64(e.weight) + float64(jpBucket[e.word])) * iv.Weight * 0.80
-					if sc > bestScore {
-						bestScore = sc
-						bestWord = e.word
-					}
+					addCandidate(e.word, sc)
 				}
 			}
-			if bestWord != "" {
-				return bestWord, bestScore, true
+			if len(bestByWord) > 0 {
+				return sortAndTakeTopWordScores(bestByWord, prevWords, d, maxK)
 			}
 		}
 	}
 
-	// 2. 多音节词且末音节未输完（如 ["jian", "k"] / ["jian", "ko"] -> 监控）
+	// 2. 多音节词且末音节未输完（如 ["jian", "k"] / ["jian", "ko"]）：
+	// 改用 SyllablesByPrefix 精确枚举合法末音节并直接查 map，避免前缀扫描被 jiankang* 长词截断漏掉 jiankong。
 	if len(subSyls) == 2 && fuzzy.ValidSyllables[subSyls[0]] {
 		type prefVar struct {
 			key    string
 			weight float64
 		}
-		last := subSyls[len(subSyls)-1]
-		lead := strings.Join(subSyls[:len(subSyls)-1], "")
-		pvs := []prefVar{{key: lead + last, weight: 1.0}}
+		last := subSyls[1]
+		lead := subSyls[0]
+		s2List := fuzzy.SyllablesByPrefix[last]
+		if len(s2List) == 0 {
+			return nil
+		}
+		pvs := []prefVar{{key: lead, weight: 1.0}}
 		if fuzzyEnabled {
-			for _, qv := range fuzzy.ExpandQuery(strings.Join(subSyls[:len(subSyls)-1], "'"), true, fuzzyRules, 4) {
+			for _, qv := range fuzzy.ExpandQuery(lead, true, fuzzyRules, 4) {
 				if qv.FullKey == lead {
 					continue
 				}
-				pvs = append(pvs, prefVar{key: qv.FullKey + last, weight: qv.Weight})
+				pvs = append(pvs, prefVar{key: qv.FullKey, weight: qv.Weight})
 			}
 		}
 		for _, pv := range pvs {
-			idx := sort.SearchStrings(d.pinyinKeys, pv.key)
-			scanned := 0
-			for i := idx; i < len(d.pinyinKeys) && scanned < 20; i++ {
-				k := d.pinyinKeys[i]
-				if !strings.HasPrefix(k, pv.key) {
-					break
+			for _, s2 := range s2List {
+				fullK := pv.key + s2
+				entries := d.pinyinMap[fullK]
+				if len(entries) == 0 {
+					continue
 				}
-				scanned++
-				entries := d.pinyinMap[k]
-				maxAdd := len(entries)
-				if maxAdd > 3 {
-					maxAdd = 3
+				maxScan := len(entries)
+				if maxScan > 24 {
+					maxScan = 24
 				}
-				uBucket := d.userFreq["pinyin"][k]
-				for _, e := range entries[:maxAdd] {
-					if utf8.RuneCountInString(e.word) != len(subSyls) {
+				uBucket := d.userFreq["pinyin"][fullK]
+				scale := 0.85
+				if pv.weight < 0.99 {
+					scale = 0.75
+				}
+				for idx, e := range entries[:maxScan] {
+					if idx >= 3 && !hasBigramTarget(e.word) {
 						continue
 					}
-					scale := 0.85
-					if pv.weight < 0.99 {
-						scale = 0.75
+					if utf8.RuneCountInString(e.word) != 2 {
+						continue
 					}
 					sc := (float64(e.weight) + float64(uBucket[e.word])) * pv.weight * scale
-					if sc > bestScore {
-						bestScore = sc
-						bestWord = e.word
-					}
+					addCandidate(e.word, sc)
 				}
 			}
 		}
-		if bestWord != "" {
-			return bestWord, bestScore, true
-		}
-		return "", 0, false
+		return sortAndTakeTopWordScores(bestByWord, prevWords, d, maxK)
 	}
 
 	// 3. 单音节尾部前缀（如 "j" / "zh" / "ko"）
 	if len(subSyls) != 1 {
-		return "", 0, false
+		return nil
 	}
-	pk := subSyls[0]
-	idx := sort.SearchStrings(d.pinyinKeys, pk)
-	scanned := 0
-	for i := idx; i < len(d.pinyinKeys) && scanned < 28; i++ {
-		k := d.pinyinKeys[i]
-		if !strings.HasPrefix(k, pk) {
-			break
-		}
-		scanned++
-		if !fuzzy.ValidSyllables[k] {
+	sList := fuzzy.SyllablesByPrefix[subSyls[0]]
+	for _, k := range sList {
+		entries := d.pinyinMap[k]
+		if len(entries) == 0 {
 			continue
 		}
-		entries := d.pinyinMap[k]
-		maxAdd := len(entries)
-		if maxAdd > 2 {
-			maxAdd = 2
+		maxScan := len(entries)
+		if maxScan > 16 {
+			maxScan = 16
 		}
 		uBucket := d.userFreq["pinyin"][k]
-		for _, e := range entries[:maxAdd] {
+		for idx, e := range entries[:maxScan] {
+			if idx >= 2 && !hasBigramTarget(e.word) {
+				continue
+			}
 			if utf8.RuneCountInString(e.word) != 1 {
 				continue
 			}
 			sc := (float64(e.weight) + float64(uBucket[e.word])) * 0.75
-			if sc > bestScore {
-				bestScore = sc
-				bestWord = e.word
-			}
+			addCandidate(e.word, sc)
 		}
 	}
-	if bestWord != "" {
-		return bestWord, bestScore, true
-	}
-	return "", 0, false
+	return sortAndTakeTopWordScores(bestByWord, prevWords, d, maxK)
 }
 
-func (d *Dictionary) composeSentenceLocked(syls []string, fuzzyEnabled bool, fuzzyRules map[string]bool) (string, float64, bool, bool) {
+func sortAndTakeTopWordScores(bestByWord map[string]float64, prevWords map[string]bool, d *Dictionary, maxK int) []wordScore {
+	if len(bestByWord) == 0 {
+		return nil
+	}
+	type rankedWord struct {
+		ws    wordScore
+		total float64
+	}
+	items := make([]rankedWord, 0, len(bestByWord))
+	for w, sc := range bestByWord {
+		items = append(items, rankedWord{
+			ws:    wordScore{word: w, score: sc},
+			total: sc + d.maxPrevBigramBonusLocked(prevWords, w),
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].total != items[j].total {
+			return items[i].total > items[j].total
+		}
+		return items[i].ws.word < items[j].ws.word
+	})
+	if len(items) > maxK {
+		items = items[:maxK]
+	}
+	out := make([]wordScore, len(items))
+	for i, it := range items {
+		out[i] = it.ws
+	}
+	return out
+}
+
+func (d *Dictionary) composeSentencesLocked(syls []string, fuzzyEnabled bool, fuzzyRules map[string]bool, maxResults int) []composedSentence {
 	n := len(syls)
-	if n < 2 || n > 16 {
-		return "", 0, false, false
+	if n < 2 || n > 16 || maxResults <= 0 {
+		return nil
 	}
 
-	dpScore := make([]float64, n+1)
-	dpText := make([]string, n+1)
-	dpOK := make([]bool, n+1)
-	dpUsedPrefix := make([]bool, n+1)
-	dpOK[0] = true
+	const beamK = 5
+	type dpNode struct {
+		text       string
+		lastWord   string
+		segments   []string
+		score      float64
+		usedPrefix bool
+		hasBigram  bool
+	}
+
+	dp := make([][]dpNode, n+1)
+	dp[0] = []dpNode{{}}
+
+	pushNode := func(pos int, cand dpNode) {
+		list := dp[pos]
+		for idx, existing := range list {
+			if existing.text == cand.text {
+				if cand.score > existing.score || (!cand.usedPrefix && existing.usedPrefix && cand.score >= existing.score-50) {
+					list[idx] = cand
+				}
+				return
+			}
+		}
+		dp[pos] = append(list, cand)
+	}
+
+	pruneBeam := func(pos int, k int) {
+		list := dp[pos]
+		if len(list) <= 1 {
+			return
+		}
+		sort.Slice(list, func(a, b int) bool {
+			if list[a].score != list[b].score {
+				return list[a].score > list[b].score
+			}
+			return list[a].text < list[b].text
+		})
+		if len(list) > k {
+			list = list[:k]
+		}
+		dp[pos] = list
+	}
 
 	for i := 0; i < n; i++ {
-		if !dpOK[i] {
+		if len(dp[i]) == 0 {
 			continue
 		}
+		pruneBeam(i, beamK)
+
+		prevWords := make(map[string]bool, len(dp[i]))
+		for _, prev := range dp[i] {
+			if prev.lastWord != "" {
+				prevWords[prev.lastWord] = true
+			}
+		}
+
 		maxSpan := n - i
 		if maxSpan > 4 {
 			maxSpan = 4
 		}
 		for span := maxSpan; span >= 1; span-- {
-			var subVars []fuzzy.QueryVariant
-			if span == 1 {
-				subVars = fuzzy.ExpandSyllable(syls[i], fuzzyEnabled, fuzzyRules)
-			} else {
-				subVars = fuzzy.ExpandQuery(strings.Join(syls[i:i+span], "'"), fuzzyEnabled, fuzzyRules, 8)
-			}
+			subSyls := syls[i : i+span]
 			spanBonus := 0.0
 			if span == 2 {
 				spanBonus = 4800.0
@@ -1088,67 +1265,160 @@ func (d *Dictionary) composeSentenceLocked(syls []string, fuzzyEnabled bool, fuz
 				spanBonus = 14500.0
 			}
 
-			bestWord := ""
-			bestW := -1.0
-			usedPrefix := false
-			for _, sv := range subVars {
-				entries := d.pinyinMap[sv.FullKey]
-				if len(entries) == 0 {
-					continue
+			exactByWord := make(map[string]float64)
+			if allCompleteSyllables(subSyls) {
+				var subVars []fuzzy.QueryVariant
+				if span == 1 {
+					subVars = fuzzy.ExpandSyllable(subSyls[0], fuzzyEnabled, fuzzyRules)
+				} else {
+					subVars = fuzzy.ExpandQuery(strings.Join(subSyls, "'"), fuzzyEnabled, fuzzyRules, 8)
 				}
-				top := entries[0]
-				userBucket := d.userFreq["pinyin"][sv.FullKey]
-				userBonus := userBucket[top.word]
-				if len(userBucket) > 0 {
-					bestEntryScore := top.weight + userBonus
-					for _, e := range entries {
-						if b := userBucket[e.word]; b > 0 && e.weight+b > bestEntryScore {
-							bestEntryScore = e.weight + b
-							top = e
-							userBonus = b
+				for _, sv := range subVars {
+					entries := d.pinyinMap[sv.FullKey]
+					if len(entries) == 0 {
+						continue
+					}
+					userBucket := d.userFreq["pinyin"][sv.FullKey]
+					maxScan := len(entries)
+					if maxScan > 24 {
+						maxScan = 24
+					}
+					picked := 0
+					for _, e := range entries[:maxScan] {
+						if utf8.RuneCountInString(e.word) != span {
+							continue
+						}
+						isUserHit := userBucket[e.word] > 0
+						isBigramHit := d.maxPrevBigramBonusLocked(prevWords, e.word) > 0
+						if picked >= 4 && !isUserHit && !isBigramHit {
+							continue
+						}
+						if picked < 4 {
+							picked++
+						}
+						// 跨度奖励不参与模糊权重衰减：否则整句 DP 会偏向「全精确低声调字拼凑」，
+						// 而不是「我是 / 南方」这类高频模糊词，导致 wosilanfangren 拼不出「我是南方人」。
+						sc := float64(e.weight+userBucket[e.word])*sv.Weight + spanBonus
+						if prev, ok := exactByWord[e.word]; !ok || sc > prev {
+							exactByWord[e.word] = sc
 						}
 					}
 				}
-				// 跨度奖励不参与模糊权重衰减：否则整句 DP 会偏向「全精确低声调字拼凑」，
-				// 而不是「我是 / 南方」这类高频模糊词，导致 wosilanfangren 拼不出「我是南方人」。
-				sc := float64(top.weight+userBonus)*sv.Weight + spanBonus
-				if sc > bestW {
-					bestW = sc
-					bestWord = top.word
+			}
+
+			var spanCands []wordScore
+			usedPrefix := false
+			if len(exactByWord) > 0 {
+				spanCands = sortAndTakeTopWordScores(exactByWord, prevWords, d, 4)
+			} else if i > 0 && i+span == n && span <= 2 {
+				prefSpanBonus := spanBonus
+				if span >= 2 {
+					prefSpanBonus = spanBonus * 0.72
+				}
+				for _, pw := range d.topTrailingPrefixesLocked(syls[i:i+span], prevWords, fuzzyEnabled, fuzzyRules, 5) {
+					spanCands = append(spanCands, wordScore{
+						word:  pw.word,
+						score: pw.score + prefSpanBonus,
+					})
+				}
+				usedPrefix = len(spanCands) > 0
+			}
+
+			for _, prev := range dp[i] {
+				for _, w := range spanCands {
+					bBonus := d.bigramBonusLocked(prev.lastWord, w.word)
+					nextSegs := make([]string, len(prev.segments)+1)
+					copy(nextSegs, prev.segments)
+					nextSegs[len(prev.segments)] = w.word
+					pushNode(i+span, dpNode{
+						text:       prev.text + w.word,
+						lastWord:   w.word,
+						segments:   nextSegs,
+						score:      prev.score + w.score + bBonus,
+						usedPrefix: prev.usedPrefix || usedPrefix,
+						hasBigram:  prev.hasBigram || bBonus > 0,
+					})
 				}
 			}
-			if bestWord == "" && i > 0 && i+span == n && span <= 2 {
-				if pw, pScore, ok := d.bestTrailingPrefixLocked(syls[i:i+span], fuzzyEnabled, fuzzyRules); ok {
-					bestWord = pw
-					prefSpanBonus := spanBonus
-					if span >= 2 {
-						prefSpanBonus = spanBonus * 0.72
+		}
+
+		// 已学词对前缀直达捷径：当用户已形成「盘中 -> 监控」搭配偏好时，
+		// 即便后续只输入 panzhongj / panzhongjian / panzhongjk，也可直达「盘中监控」。
+		if i > 0 && n-i <= 2 {
+			trailingRaw := strings.Join(syls[i:n], "")
+			if trailingRaw != "" {
+				bigramSec := d.userFreq["bigram"]
+				for _, prev := range dp[i] {
+					if prev.lastWord == "" || bigramSec == nil {
+						continue
 					}
-					bestW = pScore + prefSpanBonus
-					usedPrefix = true
-				}
-			}
-			if bestWord != "" {
-				nextScore := dpScore[i] + bestW
-				if !dpOK[i+span] || nextScore > dpScore[i+span] {
-					dpOK[i+span] = true
-					dpScore[i+span] = nextScore
-					dpText[i+span] = dpText[i] + bestWord
-					dpUsedPrefix[i+span] = dpUsedPrefix[i] || usedPrefix
+					for nextWord, bVal := range bigramSec[prev.lastWord] {
+						if bVal <= 0 {
+							continue
+						}
+						nextPy := d.wordToFullPinyinLocked(nextWord)
+						nextInit := d.wordToInitialsLocked(nextWord)
+						matchFullPref := nextPy != "" && strings.HasPrefix(nextPy, trailingRaw) && nextPy != trailingRaw
+						matchInitPref := len(trailingRaw) >= 2 && nextInit != "" && strings.HasPrefix(nextInit, trailingRaw)
+						if !matchFullPref && !matchInitPref {
+							continue
+						}
+						bBonus := d.bigramBonusLocked(prev.lastWord, nextWord)
+						nextSegs := make([]string, len(prev.segments)+1)
+						copy(nextSegs, prev.segments)
+						nextSegs[len(prev.segments)] = nextWord
+						pushNode(n, dpNode{
+							text:       prev.text + nextWord,
+							lastWord:   nextWord,
+							segments:   nextSegs,
+							score:      prev.score + 2600.0 + bBonus + 4800.0*0.72,
+							usedPrefix: true,
+							hasBigram:  true,
+						})
+					}
 				}
 			}
 		}
 	}
 
-	if dpOK[n] && dpText[n] != "" {
-		return dpText[n], dpScore[n], !dpUsedPrefix[n], true
+	buildResult := func(nodes []dpNode, scale float64, allowComplete bool) []composedSentence {
+		if len(nodes) == 0 {
+			return nil
+		}
+		sort.Slice(nodes, func(a, b int) bool {
+			if nodes[a].score != nodes[b].score {
+				return nodes[a].score > nodes[b].score
+			}
+			return nodes[a].text < nodes[b].text
+		})
+		if len(nodes) > maxResults {
+			nodes = nodes[:maxResults]
+		}
+		out := make([]composedSentence, 0, len(nodes))
+		for _, nd := range nodes {
+			if nd.text == "" {
+				continue
+			}
+			out = append(out, composedSentence{
+				text:      nd.text,
+				segments:  nd.segments,
+				score:     nd.score * scale,
+				complete:  allowComplete && !nd.usedPrefix,
+				hasBigram: nd.hasBigram,
+			})
+		}
+		return out
+	}
+
+	if len(dp[n]) > 0 {
+		return buildResult(dp[n], 1.0, true)
 	}
 	for reach := n - 1; reach >= 1; reach-- {
-		if dpOK[reach] && dpText[reach] != "" {
-			return dpText[reach], dpScore[reach] * 0.7, false, true
+		if len(dp[reach]) > 0 {
+			return buildResult(dp[reach], 0.7, false)
 		}
 	}
-	return "", 0, false, false
+	return nil
 }
 
 // QueryPinyin 查询拼音候选词（支持全拼、简拼、12 组模糊音、O(log N) 前缀联想与动态规划整句组词）。
@@ -1228,39 +1498,84 @@ func (d *Dictionary) QueryPinyin(rawCode string, fuzzyEnabled bool, fuzzyRules m
 	}
 
 	if len(paths) > 0 {
-		bestSentence := ""
-		bestDPScore := -1.0
-		bestComplete := false
+		hadExact := len(res) > 0
+		mergedMap := make(map[string]composedSentence)
 		maxTry := len(paths)
 		if maxTry > 2 {
 			maxTry = 2
+		}
+		minPathLen := 0
+		for _, p := range paths[:maxTry] {
+			if len(p) >= 2 && (minPathLen == 0 || len(p) < minPathLen) {
+				minPathLen = len(p)
+			}
 		}
 		for _, p := range paths[:maxTry] {
 			if len(p) < 2 {
 				continue
 			}
-			if sentence, dpScore, complete, ok := d.composeSentenceLocked(p, fuzzyEnabled, fuzzyRules); ok {
-				if (complete && !bestComplete) || (complete == bestComplete && dpScore > bestDPScore) {
-					bestDPScore = dpScore
-					bestSentence = sentence
-					bestComplete = complete
+			pathPenalty := float64(len(p)-minPathLen) * 3200.0
+			for _, cs := range d.composeSentencesLocked(p, fuzzyEnabled, fuzzyRules, 5) {
+				if pathPenalty > 0 {
+					cs.score -= pathPenalty
+				}
+				if prev, ok := mergedMap[cs.text]; !ok || (cs.complete && !prev.complete) || (cs.complete == prev.complete && cs.score > prev.score) {
+					mergedMap[cs.text] = cs
 				}
 			}
 		}
-		if bestSentence != "" {
-			if _, exists := res[bestSentence]; !exists {
-				normScore := 1800.0 + bestDPScore*0.05
+		if len(mergedMap) > 0 {
+			merged := make([]composedSentence, 0, len(mergedMap))
+			for _, cs := range mergedMap {
+				merged = append(merged, cs)
+			}
+			sortScore := func(cs composedSentence) float64 {
+				s := 1800.0 + cs.score*0.05
+				if cs.complete && !cs.hasBigram {
+					s += 80.0
+				}
+				return s
+			}
+			sort.Slice(merged, func(i, j int) bool {
+				si, sj := sortScore(merged[i]), sortScore(merged[j])
+				if si != sj {
+					return si > sj
+				}
+				return merged[i].text < merged[j].text
+			})
+
+			inserted := 0
+			nonBigramAdded := 0
+			maxInsert := 5
+			if hadExact {
+				maxInsert = 3
+			}
+			for _, cs := range merged {
+				if inserted >= maxInsert {
+					break
+				}
+				if hadExact && !cs.hasBigram && nonBigramAdded >= 1 {
+					continue
+				}
+				if _, exists := res[cs.text]; exists {
+					continue
+				}
 				hint := "联想"
-				if bestComplete {
+				if cs.complete {
 					hint = "整句"
 				}
-				res[bestSentence] = Candidate{
-					Text:     bestSentence,
+				res[cs.text] = Candidate{
+					Text:     cs.text,
 					Code:     cleanKey,
 					Source:   "pinyin",
-					Score:    normScore,
+					Score:    sortScore(cs),
 					Hint:     hint,
-					Composed: bestComplete,
+					Composed: cs.complete,
+					Segments: cs.segments,
+				}
+				inserted++
+				if !cs.hasBigram {
+					nonBigramAdded++
 				}
 			}
 		}

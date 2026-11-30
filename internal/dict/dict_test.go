@@ -281,3 +281,76 @@ func TestWubiMultiCharProjectsToPinyinSync(t *testing.T) {
 	deltaOps, _ := d.ExportDelta(0, true)
 	checkOps("delta", deltaOps)
 }
+
+func TestTopKMultiCandidateAndBigramAssociation(t *testing.T) {
+	d, dir := setupTestDict(t)
+	rules := config.DefaultFuzzyRules()
+
+	// 1. 学习前：panzhonjiank 应展开多条候选，同时包含「盘中健康」与「盘中监控」（带 Segments）
+	cBeforeK := d.QueryPinyin("panzhonjiank", true, rules, false, 10)
+	if len(cBeforeK) < 2 {
+		t.Fatalf("expected >= 2 multi-word candidates for 'panzhonjiank', got %+v", cBeforeK)
+	}
+	foundJK, foundJKong := false, false
+	for _, c := range cBeforeK {
+		if c.Text == "盘中健康" && !c.Composed {
+			foundJK = true
+		}
+		if c.Text == "盘中监控" && !c.Composed && len(c.Segments) == 2 && c.Segments[0] == "盘中" && c.Segments[1] == "监控" {
+			foundJKong = true
+		}
+	}
+	if !foundJK || !foundJKong {
+		t.Fatalf("expected both '盘中健康' and '盘中监控' before learning, got %+v", cBeforeK)
+	}
+
+	// 2. 学习前：panzhongjian 也应给出 >= 2 条多候选（不再只是 1/1）
+	cBeforeJian := d.QueryPinyin("panzhongjian", true, rules, false, 10)
+	if len(cBeforeJian) < 2 {
+		t.Fatalf("expected >= 2 candidates for 'panzhongjian', got %+v", cBeforeJian)
+	}
+
+	// 3. 记录搭配偏好：盘中 -> 监控
+	d.RecordBigrams([]string{"盘中", "监控"})
+
+	for _, mid := range []string{"panzhongj", "panzhongjian", "panzhonjiank", "panzhongjianko"} {
+		cands := d.QueryPinyin(mid, true, rules, false, 10)
+		if len(cands) == 0 || cands[0].Text != "盘中监控" || cands[0].Composed {
+			t.Fatalf("after bigram learning, QueryPinyin(%q) expected #1='盘中监控' (Composed=false), got %+v", mid, cands)
+		}
+	}
+	cFull := d.QueryPinyin("panzhongjiankong", true, rules, false, 10)
+	if len(cFull) == 0 || cFull[0].Text != "盘中监控" || !cFull[0].Composed {
+		t.Fatalf("after bigram learning, QueryPinyin(\"panzhongjiankong\") expected #1='盘中监控' (Composed=true), got %+v", cFull)
+	}
+
+	// 4. 验证落盘持久化与局域网增量导出/合并
+	d.FlushUserDict()
+	d2 := NewWithUserDir(dir, dir)
+	cReloaded := d2.QueryPinyin("panzhonjiank", true, rules, false, 10)
+	if len(cReloaded) == 0 || cReloaded[0].Text != "盘中监控" {
+		t.Fatalf("expected reloaded dict to preserve bigram ranking for 'panzhonjiank', got %+v", cReloaded)
+	}
+
+	checkBigramOp := func(label string, ops []DeltaOp) {
+		for _, op := range ops {
+			if op.Kind == "freq" && op.Source == "bigram" && op.Code == "盘中" && op.Word == "监控" && op.Bonus >= 1800 {
+				return
+			}
+		}
+		t.Fatalf("%s: expected synced bigram op (盘中 -> 监控), got %+v", label, ops)
+	}
+	snap, _ := d.ExportFullSnapshot(true)
+	checkBigramOp("snapshot", snap)
+	delta, _ := d.ExportDelta(0, true)
+	checkBigramOp("delta", delta)
+
+	d3, _ := setupTestDict(t)
+	if applied := d3.MergeDelta(delta); applied < 1 {
+		t.Fatalf("expected MergeDelta to apply bigram op, got %d", applied)
+	}
+	cSynced := d3.QueryPinyin("panzhonjiank", true, rules, false, 10)
+	if len(cSynced) == 0 || cSynced[0].Text != "盘中监控" {
+		t.Fatalf("expected peer dict after MergeDelta to rank '盘中监控' #1, got %+v", cSynced)
+	}
+}
