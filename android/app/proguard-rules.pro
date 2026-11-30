@@ -1,4 +1,5 @@
 -keep class com.qinshu.ime.QinShuImeService { *; }
 -keep class com.qinshu.ime.SettingsActivity { *; }
 -keep class com.qinshu.ime.smart.OtpNotificationListener { *; }
+-keep class com.qinshu.ime.smart.ApkFileProvider { *; }
 -dontwarn kotlin.**

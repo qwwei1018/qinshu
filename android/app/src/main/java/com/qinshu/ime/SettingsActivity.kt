@@ -1,6 +1,7 @@
 package com.qinshu.ime
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.res.Configuration
 import android.net.Uri
@@ -25,7 +26,10 @@ import com.qinshu.ime.config.PrefsManager
 import com.qinshu.ime.config.QinTheme
 import com.qinshu.ime.engine.LayoutMode
 import com.qinshu.ime.engine.UserDictStore
+import com.qinshu.ime.smart.AppUpdater
 import com.qinshu.ime.smart.LanSyncManager
+import java.io.File
+import java.util.Locale
 import kotlin.concurrent.thread
 
 /**
@@ -35,6 +39,10 @@ class SettingsActivity : Activity() {
 
     private lateinit var prefs: PrefsManager
     private lateinit var userStore: UserDictStore
+    private var pendingUpdateApk: File? = null
+    private var updateBusy: Boolean = false
+    private var updateStatusText: TextView? = null
+    private var updateBtn: Button? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -223,7 +231,24 @@ class SettingsActivity : Activity() {
             }
         })
 
-        // 6. 本地文件手动导入桌面词频
+        // 6. 应用更新（在线检查新版）
+        val curVer = currentAppVersionName()
+        root.addView(sectionTitle("应用更新（在线检查新版）", d))
+        val updStatus = TextView(this).apply {
+            text = "当前版本：v$curVer（固定正式签名，可直接覆盖升级不丢词库）"
+            textSize = 12.5f
+            setPadding(0, (2 * d).toInt(), 0, (6 * d).toInt())
+        }
+        updateStatusText = updStatus
+        val updBtn = Button(this).apply {
+            text = "检查更新"
+            setOnClickListener { startCheckUpdate(curVer) }
+        }
+        updateBtn = updBtn
+        root.addView(updStatus)
+        root.addView(updBtn)
+
+        // 7. 本地文件手动导入桌面词频
         root.addView(Button(this).apply {
             text = "从本地文件手动导入桌面版 user_dict.json"
             setOnClickListener {
@@ -275,6 +300,124 @@ class SettingsActivity : Activity() {
         }
     }
 
+    private fun currentAppVersionName(): String = runCatching {
+        @Suppress("DEPRECATION")
+        packageManager.getPackageInfo(packageName, 0).versionName
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: "1.1.12"
+
+    private fun setUpdateUiBusy(busy: Boolean, status: String? = null) {
+        updateBusy = busy
+        updateBtn?.isEnabled = !busy
+        if (status != null) {
+            updateStatusText?.text = status
+        }
+    }
+
+    private fun startCheckUpdate(curVer: String) {
+        if (updateBusy) return
+        setUpdateUiBusy(true, "正在检查最新版本…")
+        thread {
+            val res = AppUpdater.checkLatest(curVer)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                res.onFailure { e ->
+                    setUpdateUiBusy(false, "检查更新失败：${e.message}")
+                    AlertDialog.Builder(this)
+                        .setTitle("检查更新失败")
+                        .setMessage("无法连接到 GitHub Releases：${e.message}\n\n是否打开下载页面手动查看？")
+                        .setPositiveButton("打开 Releases 页面") { _, _ ->
+                            runCatching {
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(AppUpdater.RELEASES_PAGE_URL)))
+                            }
+                        }
+                        .setNegativeButton("关闭", null)
+                        .show()
+                }.onSuccess { (info, hasUpdate) ->
+                    setUpdateUiBusy(
+                        false,
+                        if (hasUpdate) "发现新版本：${info.tagName}（当前 v$curVer）" else "当前已是最新版本 (v$curVer)",
+                    )
+                    if (!hasUpdate) {
+                        Toast.makeText(this, "当前已是最新版本 (v$curVer)", Toast.LENGTH_SHORT).show()
+                        return@onSuccess
+                    }
+                    val notes = info.body.trim().let { if (it.length > 350) it.take(350) + "..." else it }
+                    val msg = buildString {
+                        append("当前版本：v").append(curVer).append('\n')
+                        append("最新版本：").append(info.tagName).append('\n')
+                        if (notes.isNotEmpty()) {
+                            append('\n').append(notes).append('\n')
+                        }
+                        append("\n下载完成后可直接覆盖安装，个人词库与配对码完整保留。")
+                    }
+                    AlertDialog.Builder(this)
+                        .setTitle("发现新版本 ${info.tagName}")
+                        .setMessage(msg)
+                        .setPositiveButton("立即下载并更新") { _, _ -> startDownloadAndInstall(info) }
+                        .setNegativeButton("稍后", null)
+                        .show()
+                }
+            }
+        }
+    }
+
+    private fun startDownloadAndInstall(info: AppUpdater.ReleaseInfo) {
+        if (updateBusy) return
+        setUpdateUiBusy(true, "正在连接下载 ${info.tagName}…")
+        thread {
+            val res = AppUpdater.downloadApk(this, info) { downloaded, total ->
+                val text = if (total > 0) {
+                    val pct = ((downloaded * 100) / total).toInt().coerceIn(0, 100)
+                    String.format(
+                        Locale.US,
+                        "正在下载更新… %d%% (%.1f / %.1f MB)",
+                        pct,
+                        downloaded / 1_048_576.0,
+                        total / 1_048_576.0,
+                    )
+                } else {
+                    String.format(Locale.US, "正在下载更新… %.1f MB", downloaded / 1_048_576.0)
+                }
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        updateStatusText?.text = text
+                    }
+                }
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                res.onFailure { e ->
+                    setUpdateUiBusy(false, "下载失败：${e.message}")
+                    Toast.makeText(this, "下载更新失败：${e.message}", Toast.LENGTH_LONG).show()
+                }.onSuccess { apkFile ->
+                    setUpdateUiBusy(false, "下载完成 (${info.tagName})，正在启动安装程序…")
+                    launchApkInstall(apkFile)
+                }
+            }
+        }
+    }
+
+    private fun launchApkInstall(apkFile: File) {
+        if (!AppUpdater.canInstallPackages(this)) {
+            pendingUpdateApk = apkFile
+            Toast.makeText(this, "请先开启「允许来自此来源的应用」，开启后将自动继续安装", Toast.LENGTH_LONG).show()
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName"),
+            )
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_UNKNOWN_SOURCES)
+            return
+        }
+        pendingUpdateApk = null
+        runCatching {
+            startActivity(AppUpdater.buildInstallIntent(apkFile))
+        }.onFailure { e ->
+            updateStatusText?.text = "拉起安装器失败：${e.message}"
+            Toast.makeText(this, "拉起安装器失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun sectionTitle(title: String, d: Float): TextView = TextView(this).apply {
         text = title
         textSize = 15f
@@ -294,6 +437,11 @@ class SettingsActivity : Activity() {
             }.onFailure { e ->
                 Toast.makeText(this, "导入失败：${e.message}", Toast.LENGTH_LONG).show()
             }
+        } else if (requestCode == REQ_UNKNOWN_SOURCES) {
+            val apk = pendingUpdateApk
+            if (apk != null && apk.isFile && AppUpdater.canInstallPackages(this)) {
+                launchApkInstall(apk)
+            }
         }
     }
 
@@ -304,5 +452,6 @@ class SettingsActivity : Activity() {
 
     companion object {
         private const val REQ_IMPORT_USER_DICT = 1001
+        private const val REQ_UNKNOWN_SOURCES = 1002
     }
 }
