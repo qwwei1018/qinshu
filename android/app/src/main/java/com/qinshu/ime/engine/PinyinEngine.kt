@@ -302,10 +302,21 @@ class PinyinEngine(
         }
 
         val paths = FuzzyPinyin.segmentPinyin(code, 2)
-        if (paths.isNotEmpty() && paths[0].size in 2..16) {
-            composeSentence(paths[0])?.let { (sentence, dpScore) ->
+        if (paths.isNotEmpty()) {
+            var bestSentence: String? = null
+            var bestDpScore = -1.0
+            for (p in paths) {
+                if (p.size !in 2..16) continue
+                composeSentence(p)?.let { (sentence, dpScore) ->
+                    if (dpScore > bestDpScore) {
+                        bestDpScore = dpScore
+                        bestSentence = sentence
+                    }
+                }
+            }
+            bestSentence?.let { sentence ->
                 if (!resMap.containsKey(sentence)) {
-                    putBest(Candidate(sentence, cleanKey, "pinyin", 14000.0 + dpScore * 0.08, "整句", composed = true))
+                    putBest(Candidate(sentence, cleanKey, "pinyin", 14000.0 + bestDpScore * 0.08, "整句", composed = true))
                 }
             }
         }
@@ -544,7 +555,7 @@ class PinyinEngine(
     }
 
     private fun composeT9Sentence(digits: String): Pair<String, Double>? {
-        val n = minOf(digits.length, 16)
+        val n = minOf(digits.length, 24)
         val dpScore = DoubleArray(n + 1) { -1.0 }
         val dpText = arrayOfNulls<String>(n + 1)
         dpScore[0] = 0.0
@@ -552,7 +563,7 @@ class PinyinEngine(
 
         for (i in 0 until n) {
             if (dpScore[i] < 0) continue
-            val maxLen = minOf(8, n - i)
+            val maxLen = minOf(12, n - i)
             for (len in maxLen downTo 1) {
                 val sub = digits.substring(i, i + len)
                 val t9Vars = if (fuzzyEnabled) {
@@ -581,7 +592,7 @@ class PinyinEngine(
                     }
                 }
                 val word = bestWord ?: continue
-                val nextScore = dpScore[i] + bestWeight + len * 800.0
+                val nextScore = dpScore[i] + bestWeight + len * 900.0
                 if (nextScore > dpScore[i + len]) {
                     dpScore[i + len] = nextScore
                     dpText[i + len] = dpText[i] + word

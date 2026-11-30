@@ -911,7 +911,7 @@ func (d *Dictionary) QueryWubi(code string, showHint bool, limit int) []Candidat
 
 func (d *Dictionary) composeSentenceLocked(syls []string, fuzzyEnabled bool, fuzzyRules map[string]bool) (string, float64, bool) {
 	n := len(syls)
-	if n < 2 || n > 12 {
+	if n < 2 || n > 16 {
 		return "", 0, false
 	}
 
@@ -1064,12 +1064,29 @@ func (d *Dictionary) QueryPinyin(rawCode string, fuzzyEnabled bool, fuzzyRules m
 		}
 	}
 
-	if len(paths) > 0 && len(paths[0]) >= 2 {
-		if sentence, dpScore, ok := d.composeSentenceLocked(paths[0], fuzzyEnabled, fuzzyRules); ok {
-			if _, exists := res[sentence]; !exists {
-				normScore := 1800.0 + dpScore*0.05
-				res[sentence] = Candidate{
-					Text:     sentence,
+	if len(paths) > 0 {
+		bestSentence := ""
+		bestDPScore := -1.0
+		maxTry := len(paths)
+		if maxTry > 2 {
+			maxTry = 2
+		}
+		for _, p := range paths[:maxTry] {
+			if len(p) < 2 {
+				continue
+			}
+			if sentence, dpScore, ok := d.composeSentenceLocked(p, fuzzyEnabled, fuzzyRules); ok {
+				if dpScore > bestDPScore {
+					bestDPScore = dpScore
+					bestSentence = sentence
+				}
+			}
+		}
+		if bestSentence != "" {
+			if _, exists := res[bestSentence]; !exists {
+				normScore := 1800.0 + bestDPScore*0.05
+				res[bestSentence] = Candidate{
+					Text:     bestSentence,
 					Code:     cleanKey,
 					Source:   "pinyin",
 					Score:    normScore,

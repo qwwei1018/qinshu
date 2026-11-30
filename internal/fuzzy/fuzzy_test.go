@@ -1,6 +1,9 @@
 package fuzzy
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestIncompletePrefixSegmentation(t *testing.T) {
 	paths := SegmentPinyin("zhon", 4)
@@ -50,6 +53,25 @@ func TestIsPotentialPinyinPrefix(t *testing.T) {
 	for _, s := range []string{"khlg", "dcgt", "dwnn", "aawt", "wqvb", "emsf"} {
 		if IsPotentialPinyinPrefix(s) {
 			t.Errorf("expected wubi code %q NOT to be a pinyin prefix", s)
+		}
+	}
+}
+
+func TestOnToOngContinuousSegmentation(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want []string
+	}{
+		{"panzhongjiankong", []string{"pan", "zhong", "jian", "kong"}},
+		{"panzhonjiankong", []string{"pan", "zhong", "jian", "kong"}},
+		{"panzhonjiankon", []string{"pan", "zhong", "jian", "kon"}},
+		{"gonzuo", []string{"gong", "zuo"}},
+		{"zhonwen", []string{"zhong", "wen"}},
+	}
+	for _, tc := range cases {
+		paths := SegmentPinyin(tc.raw, 4)
+		if len(paths) == 0 || !reflect.DeepEqual(paths[0], tc.want) {
+			t.Fatalf("SegmentPinyin(%q) = %+v, want %+v", tc.raw, paths, tc.want)
 		}
 	}
 }

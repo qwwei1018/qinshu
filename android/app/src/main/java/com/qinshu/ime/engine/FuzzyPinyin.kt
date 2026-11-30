@@ -92,6 +92,19 @@ object FuzzyPinyin {
         m
     }
 
+    /** 预计算省略 -ong 尾字母 g 的 T9 映射（如 9466 -> [zhong], 566 -> [kong, long]） */
+    val t9OnToSyllables: Map<String, List<String>> by lazy {
+        val m = HashMap<String, MutableList<String>>(32)
+        for (syl in validSyllables) {
+            if (syl.endsWith("ong")) {
+                val t9 = stringToT9(syl.dropLast(1))
+                m.getOrPut(t9) { ArrayList() }.add(syl)
+            }
+        }
+        m.values.forEach { it.sort() }
+        m
+    }
+
     /** 26 键邻键容错映射（手机拇指高频误触键对） */
     val adjacentKeys: Map<Char, String> = mapOf(
         'q' to "wa", 'w' to "qeas", 'e' to "wrsd", 'r' to "etdf", 't' to "ryfg",
@@ -144,9 +157,15 @@ object FuzzyPinyin {
         val res = LinkedHashMap<String, Double>()
         res[s] = 1.0
         uvEquiv[s]?.let { res[it] = 0.85 }
+        var baseForFuzzy = s
+        if (s.endsWith("on") && validSyllables.contains(s + "g")) {
+            val ong = s + "g"
+            res[ong] = 0.95
+            baseForFuzzy = ong
+        }
 
         if (enabled) {
-            val (ini, fin) = splitInitialFinal(s)
+            val (ini, fin) = splitInitialFinal(baseForFuzzy)
             val iniVars = mutableListOf(ini to 1.0)
             for (p in initialPairs) {
                 if (rules[p.rule] != true) continue
@@ -228,6 +247,19 @@ object FuzzyPinyin {
                     if (results.size >= maxPaths) return
                 }
             }
+            if (!matchedFull) {
+                val onMax = minOf(5, n - pos)
+                for (len in onMax downTo 3) {
+                    val piece = text.substring(pos, pos + len)
+                    if (piece.endsWith("on") && validSyllables.contains(piece + "g") && pos + len < n && text[pos + len] != 'g') {
+                        matchedFull = true
+                        acc.add(piece + "g")
+                        dfs(pos + len)
+                        acc.removeAt(acc.size - 1)
+                        if (results.size >= maxPaths) return
+                    }
+                }
+            }
             val rem = text.substring(pos)
             if (!matchedFull && rem.length <= 5 && validSyllablePrefixes.contains(rem)) {
                 acc.add(rem)
@@ -307,7 +339,7 @@ object FuzzyPinyin {
         val out = LinkedHashMap<String, Double>()
         out[clean] = 1.0
 
-        // 单音节直接映射（如 74 -> si -> shi -> 744）
+        // 单音节直接映射（如 74 -> si -> shi -> 744；或 9466 -> zhon -> zhong -> 94664）
         t9ToSyllables[clean]?.forEach { syl ->
             expandSyllable(syl, true, rules)
                 .filter { validSyllables.contains(it.fullKey) }
@@ -315,6 +347,15 @@ object FuzzyPinyin {
                     // 只保留完整合法音节，避免 "7"(p/q/r/s) 被展开成 "74"(sh) 这类半截音节键
                     val t9 = stringToT9(v.fullKey)
                     if (t9.isNotEmpty() && (out[t9] ?: 0.0) < v.weight) out[t9] = v.weight
+                }
+        }
+        t9OnToSyllables[clean]?.forEach { syl ->
+            expandSyllable(syl, true, rules)
+                .filter { validSyllables.contains(it.fullKey) }
+                .forEach { v ->
+                    val t9 = stringToT9(v.fullKey)
+                    val w = v.weight * 0.95
+                    if (t9.isNotEmpty() && (out[t9] ?: 0.0) < w) out[t9] = w
                 }
         }
 
@@ -332,6 +373,16 @@ object FuzzyPinyin {
                             .forEach { v ->
                                 val t9 = stringToT9(v.fullKey)
                                 if (t9.isNotEmpty() && (segAlts[t9] ?: 0.0) < v.weight) segAlts[t9] = v.weight
+                            }
+                    }
+                    t9OnToSyllables[seg]?.take(4)?.forEach { syl ->
+                        expandSyllable(syl, true, rules)
+                            .take(4)
+                            .filter { validSyllables.contains(it.fullKey) }
+                            .forEach { v ->
+                                val t9 = stringToT9(v.fullKey)
+                                val w = v.weight * 0.95
+                                if (t9.isNotEmpty() && (segAlts[t9] ?: 0.0) < w) segAlts[t9] = w
                             }
                     }
                     val next = ArrayList<Pair<String, Double>>()
@@ -385,6 +436,20 @@ object FuzzyPinyin {
                             }
                     }
                 }
+                t9OnToSyllables[seg]?.take(4)?.forEach { syl ->
+                    if ((sylAlts[syl] ?: 0.0) < 0.95) sylAlts[syl] = 0.95
+                    if (enabled) {
+                        expandSyllable(syl, true, rules)
+                            .take(4)
+                            .filter { validSyllables.contains(it.fullKey) }
+                            .forEach { fv ->
+                                val w = fv.weight * 0.95
+                                if ((sylAlts[fv.fullKey] ?: 0.0) < w) {
+                                    sylAlts[fv.fullKey] = w
+                                }
+                            }
+                    }
+                }
                 if (sylAlts.isEmpty()) {
                     cur = emptyList()
                     break
@@ -421,7 +486,7 @@ object FuzzyPinyin {
             val maxLen = minOf(6, n - pos)
             for (len in maxLen downTo 1) {
                 val sub = digits.substring(pos, pos + len)
-                if (t9ToSyllables.containsKey(sub)) {
+                if (t9ToSyllables.containsKey(sub) || (len in 3..5 && t9OnToSyllables.containsKey(sub))) {
                     acc.add(sub)
                     dfs(pos + len)
                     acc.removeAt(acc.size - 1)

@@ -150,13 +150,19 @@ func ExpandSyllable(syl string, enabled bool, rules map[string]bool) []QueryVari
 
 	resMap := map[string]float64{s: 1.0}
 
-	// 即使模糊音关闭，仍保留常见 u/v 撮口呼自然容错（略微降权）
+	// 即使模糊音关闭，仍保留常见 u/v 撮口呼自然容错与 -on -> -ong 尾字母省略容错
 	if eq, ok := uvEquiv[s]; ok {
 		resMap[eq] = 0.85
 	}
+	baseForFuzzy := s
+	if strings.HasSuffix(s, "on") && ValidSyllables[s+"g"] {
+		ong := s + "g"
+		resMap[ong] = 0.95
+		baseForFuzzy = ong
+	}
 
 	if enabled {
-		ini, fin := SplitInitialFinal(s)
+		ini, fin := SplitInitialFinal(baseForFuzzy)
 
 		iniVars := []strWeight{{ini, 1.0}}
 		seenIni := map[string]bool{ini: true}
@@ -304,6 +310,26 @@ func SegmentPinyin(raw string, maxPaths int) [][]string {
 				acc = acc[:len(acc)-1]
 				if len(results) >= maxPaths {
 					return
+				}
+			}
+		}
+
+		// 1.5 连续输入中省略 -ong 尾字母 g 的简写容错（如 panzhonjiankong -> pan zhong jian kong）
+		if !matchedFull {
+			onMax := n - pos
+			if onMax > 5 {
+				onMax = 5
+			}
+			for length := onMax; length >= 3; length-- {
+				piece := text[pos : pos+length]
+				if strings.HasSuffix(piece, "on") && ValidSyllables[piece+"g"] && pos+length < n && text[pos+length] != 'g' {
+					matchedFull = true
+					acc = append(acc, piece+"g")
+					dfs(pos + length)
+					acc = acc[:len(acc)-1]
+					if len(results) >= maxPaths {
+						return
+					}
 				}
 			}
 		}

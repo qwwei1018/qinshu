@@ -182,6 +182,16 @@ func TestHuizhouDirectMatch(t *testing.T) {
 	}
 }
 
+func TestContinuousTwoWordCompositionWithOnShorthand(t *testing.T) {
+	d, _ := setupTestDict(t)
+	for _, input := range []string{"panzhongjiankong", "panzhonjiankong", "panzhonjiankon"} {
+		cands := d.QueryPinyin(input, true, config.DefaultFuzzyRules(), false, 10)
+		if len(cands) == 0 || cands[0].Text != "盘中监控" {
+			t.Fatalf("QueryPinyin(%q): expected '盘中监控' as #1, got %+v", input, cands)
+		}
+	}
+}
+
 func TestWubiMultiCharProjectsToPinyinSync(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "wubi86.txt"), []byte("a 工\npvhj 安卓\n"), 0o644); err != nil {

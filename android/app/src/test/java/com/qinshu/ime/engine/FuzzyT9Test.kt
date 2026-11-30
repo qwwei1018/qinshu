@@ -24,5 +24,25 @@ class FuzzyT9Test {
         val rest = FuzzyPinyin.expandT9ToPinyinCandidates("9468", true, rules).map { it.first }
         assertTrue("expected zhou in $rest", rest.contains("zhou"))
     }
+
+    @Test
+    fun onShorthandSegmentsAndExpandsForContinuousWords() {
+        val rules = FuzzyPinyin.defaultFuzzyRules()
+        assertEquals(
+            listOf("pan", "zhong", "jian", "kong"),
+            FuzzyPinyin.segmentPinyin("panzhonjiankong", 2).first(),
+        )
+        assertEquals(
+            listOf("pan", "zhong", "jian", "kon"),
+            FuzzyPinyin.segmentPinyin("panzhonjiankon", 2).first(),
+        )
+        assertTrue(FuzzyPinyin.expandSyllable("kon", true, rules).any { it.fullKey == "kong" })
+
+        val t9Panzhon = FuzzyPinyin.expandT9Digits("7269466", true, rules).map { it.first }
+        assertTrue("expected 72694664 (panzhong) in $t9Panzhon", t9Panzhon.contains("72694664"))
+
+        val t9Jiankon = FuzzyPinyin.expandT9Digits("5426566", true, rules).map { it.first }
+        assertTrue("expected 54265664 (jiankong) in $t9Jiankon", t9Jiankon.contains("54265664"))
+    }
 }
 
