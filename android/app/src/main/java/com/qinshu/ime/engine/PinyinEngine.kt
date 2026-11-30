@@ -305,18 +305,29 @@ class PinyinEngine(
         if (paths.isNotEmpty()) {
             var bestSentence: String? = null
             var bestDpScore = -1.0
+            var bestComplete = false
             for (p in paths) {
                 if (p.size !in 2..16) continue
-                composeSentence(p)?.let { (sentence, dpScore) ->
-                    if (dpScore > bestDpScore) {
+                composeSentence(p)?.let { (sentence, dpScore, complete) ->
+                    if ((complete && !bestComplete) || (complete == bestComplete && dpScore > bestDpScore)) {
                         bestDpScore = dpScore
                         bestSentence = sentence
+                        bestComplete = complete
                     }
                 }
             }
             bestSentence?.let { sentence ->
                 if (!resMap.containsKey(sentence)) {
-                    putBest(Candidate(sentence, cleanKey, "pinyin", 14000.0 + bestDpScore * 0.08, "整句", composed = true))
+                    putBest(
+                        Candidate(
+                            text = sentence,
+                            code = cleanKey,
+                            source = "pinyin",
+                            score = 14000.0 + bestDpScore * 0.08,
+                            hint = if (bestComplete) "整句" else "联想",
+                            composed = bestComplete,
+                        ),
+                    )
                 }
             }
         }
@@ -503,10 +514,79 @@ class PinyinEngine(
         return bestWord?.let { it to bestScore }
     }
 
-    private fun composeSentence(syls: List<String>): Pair<String, Double>? {
+    private fun isInitialToken(s: String): Boolean =
+        s == "zh" || s == "ch" || s == "sh" || (s.length == 1 && s[0] in 'a'..'z' && s[0] !in "aeiou")
+
+    private fun bestTrailingPrefix(subSyls: List<String>): Pair<String, Double>? {
+        if (subSyls.isEmpty()) return null
+        var bestWord: String? = null
+        var bestScore = -1.0
+
+        if (subSyls.size >= 2 && subSyls.all(::isInitialToken)) {
+            val initKey = subSyls.joinToString("")
+            for ((ik, iw) in FuzzyPinyin.expandInitials(initKey, fuzzyEnabled, fuzzyRules, 4)) {
+                val uMap = userStore.getUserFreqs("pinyin", ik).associateBy { it.word }
+                for (e in dict.lookupInitials(ik, 6)) {
+                    if (e.word.length != subSyls.size) continue
+                    val ub = uMap[e.word]?.let { userStore.effectiveBonus(it) } ?: 0.0
+                    val sc = (e.weight.toDouble() + ub) * iw * 0.80
+                    if (sc > bestScore) {
+                        bestScore = sc
+                        bestWord = e.word
+                    }
+                }
+            }
+            bestWord?.let { return it to bestScore }
+        }
+
+        if (subSyls.size == 2 && FuzzyPinyin.validSyllables.contains(subSyls[0])) {
+            val last = subSyls.last()
+            val lead = subSyls.dropLast(1).joinToString("")
+            val pvs = ArrayList<Pair<String, Double>>()
+            pvs.add((lead + last) to 1.0)
+            if (fuzzyEnabled) {
+                for (qv in FuzzyPinyin.expandQuery(subSyls.dropLast(1).joinToString("'"), true, fuzzyRules, 4)) {
+                    if (qv.fullKey != lead) {
+                        pvs.add((qv.fullKey + last) to qv.weight)
+                    }
+                }
+            }
+            for ((pk, pw) in pvs) {
+                val scale = if (pw < 0.99) 0.75 else 0.85
+                for ((fullK, e) in dict.lookupPinyinPrefix(pk, 16, 2)) {
+                    if (e.word.length != subSyls.size) continue
+                    val ub = userStore.getUserFreqs("pinyin", fullK).firstOrNull { it.word == e.word }
+                        ?.let { userStore.effectiveBonus(it) } ?: 0.0
+                    val sc = (e.weight.toDouble() + ub) * pw * scale
+                    if (sc > bestScore) {
+                        bestScore = sc
+                        bestWord = e.word
+                    }
+                }
+            }
+            return bestWord?.let { it to bestScore }
+        }
+
+        if (subSyls.size != 1) return null
+        val pk = subSyls[0]
+        for ((fullK, e) in dict.lookupPinyinPrefix(pk, 24, 2)) {
+            if (e.word.length != 1 || !FuzzyPinyin.validSyllables.contains(fullK)) continue
+            val ub = userStore.getUserFreqs("pinyin", fullK).firstOrNull { it.word == e.word }
+                ?.let { userStore.effectiveBonus(it) } ?: 0.0
+            val sc = (e.weight.toDouble() + ub) * 0.75
+            if (sc > bestScore) {
+                bestScore = sc
+                bestWord = e.word
+            }
+        }
+        return bestWord?.let { it to bestScore }
+    }
+
+    private fun composeSentence(syls: List<String>): Triple<String, Double, Boolean>? {
         val n = syls.size
         val dpScore = DoubleArray(n + 1) { -1.0 }
         val dpText = arrayOfNulls<String>(n + 1)
+        val dpUsedPrefix = BooleanArray(n + 1)
         dpScore[0] = 0.0
         dpText[0] = ""
 
@@ -518,6 +598,7 @@ class PinyinEngine(
                 val rawKey = subSyls.joinToString("")
                 var bestWord: String? = null
                 var bestWeight = -1.0
+                var usedPrefix = false
 
                 bestForPinyinKey(rawKey, 1.0)?.let { (w, sc) ->
                     bestWord = w
@@ -535,23 +616,43 @@ class PinyinEngine(
                         }
                     }
                 }
+                if (bestWord == null && i > 0 && i + span == n && span <= 2) {
+                    bestTrailingPrefix(subSyls)?.let { (pw, pSc) ->
+                        bestWord = pw
+                        bestWeight = pSc
+                        usedPrefix = true
+                    }
+                }
                 val word = bestWord ?: continue
-                val spanBonus = when (span) {
-                    2 -> 4000.0
-                    3 -> 8500.0
-                    4 -> 13000.0
+                var spanBonus = when (span) {
+                    2 -> 6000.0
+                    3 -> 12000.0
+                    4 -> 18000.0
                     else -> 0.0
+                }
+                if (usedPrefix && span >= 2) {
+                    spanBonus *= 0.72
                 }
                 // 跨度奖励不参与模糊权重衰减，保证多字词（我是 / 南方）优先于单字拼凑
                 val nextScore = dpScore[i] + bestWeight + spanBonus
                 if (nextScore > dpScore[i + span]) {
                     dpScore[i + span] = nextScore
                     dpText[i + span] = dpText[i] + word
+                    dpUsedPrefix[i + span] = dpUsedPrefix[i] || usedPrefix
                 }
             }
         }
-        val finalStr = dpText[n] ?: return null
-        return if (finalStr.isNotEmpty()) finalStr to dpScore[n] else null
+        val finalStr = dpText[n]
+        if (!finalStr.isNullOrEmpty()) {
+            return Triple(finalStr, dpScore[n], !dpUsedPrefix[n])
+        }
+        for (reach in n - 1 downTo 1) {
+            val part = dpText[reach]
+            if (!part.isNullOrEmpty()) {
+                return Triple(part, dpScore[reach] * 0.7, false)
+            }
+        }
+        return null
     }
 
     private fun composeT9Sentence(digits: String): Pair<String, Double>? {
@@ -591,6 +692,19 @@ class PinyinEngine(
                         }
                     }
                 }
+                if (bestWord == null && i > 0 && i + len == n) {
+                    for ((vk, vw) in t9Vars) {
+                        for ((fullK, e) in dict.lookupT9Prefix(vk, 8, 2)) {
+                            val ub = userStore.getUserFreqsByT9(fullK).firstOrNull { it.item.word == e.word }
+                                ?.let { userStore.effectiveBonus(it.item) } ?: 0.0
+                            val sc = (e.weight.toDouble() + ub) * vw * 0.75
+                            if (sc > bestWeight) {
+                                bestWeight = sc
+                                bestWord = e.word
+                            }
+                        }
+                    }
+                }
                 val word = bestWord ?: continue
                 val nextScore = dpScore[i] + bestWeight + len * 900.0
                 if (nextScore > dpScore[i + len]) {
@@ -599,8 +713,13 @@ class PinyinEngine(
                 }
             }
         }
-        val finalStr = dpText[n] ?: return null
-        return if (finalStr.isNotEmpty()) finalStr to dpScore[n] else null
+        val finalStr = dpText[n]
+        if (!finalStr.isNullOrEmpty()) return finalStr to dpScore[n]
+        for (reach in n - 1 downTo 1) {
+            val part = dpText[reach]
+            if (!part.isNullOrEmpty()) return part to dpScore[reach] * 0.7
+        }
+        return null
     }
 
     private companion object {

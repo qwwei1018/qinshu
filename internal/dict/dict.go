@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"qinshu/internal/fuzzy"
 )
@@ -909,15 +910,158 @@ func (d *Dictionary) QueryWubi(code string, showHint bool, limit int) []Candidat
 	return out
 }
 
-func (d *Dictionary) composeSentenceLocked(syls []string, fuzzyEnabled bool, fuzzyRules map[string]bool) (string, float64, bool) {
+func isInitialToken(s string) bool {
+	return s == "zh" || s == "ch" || s == "sh" || (len(s) == 1 && s[0] >= 'a' && s[0] <= 'z' && !strings.ContainsRune("aeiouv", rune(s[0])))
+}
+
+// bestTrailingPrefixLocked 对连打尚未输完的尾部音节前缀（如 panzhongj / panzhongjiank）进行实时联想，
+// 仅在已有合法前导词之后调用，确保不干扰五笔 4 码输入。
+func (d *Dictionary) bestTrailingPrefixLocked(subSyls []string, fuzzyEnabled bool, fuzzyRules map[string]bool) (string, float64, bool) {
+	if len(subSyls) == 0 {
+		return "", 0, false
+	}
+
+	bestWord := ""
+	bestScore := -1.0
+
+	// 1. 全声母简拼尾部（如 ["j", "k"] -> jiankong 监控）
+	if len(subSyls) >= 2 {
+		allInit := true
+		for _, s := range subSyls {
+			if !isInitialToken(s) {
+				allInit = false
+				break
+			}
+		}
+		if allInit {
+			initKey := strings.Join(subSyls, "")
+			for _, iv := range fuzzy.ExpandInitials(initKey, fuzzyEnabled, fuzzyRules, 4) {
+				entries := d.pinyinInitialsMap[iv.FullKey]
+				maxAdd := len(entries)
+				if maxAdd > 8 {
+					maxAdd = 8
+				}
+				jpBucket := d.userFreq["pinyin"][iv.FullKey]
+				for _, e := range entries[:maxAdd] {
+					if utf8.RuneCountInString(e.word) != len(subSyls) {
+						continue
+					}
+					sc := (float64(e.weight) + float64(jpBucket[e.word])) * iv.Weight * 0.80
+					if sc > bestScore {
+						bestScore = sc
+						bestWord = e.word
+					}
+				}
+			}
+			if bestWord != "" {
+				return bestWord, bestScore, true
+			}
+		}
+	}
+
+	// 2. 多音节词且末音节未输完（如 ["jian", "k"] / ["jian", "ko"] -> 监控）
+	if len(subSyls) == 2 && fuzzy.ValidSyllables[subSyls[0]] {
+		type prefVar struct {
+			key    string
+			weight float64
+		}
+		last := subSyls[len(subSyls)-1]
+		lead := strings.Join(subSyls[:len(subSyls)-1], "")
+		pvs := []prefVar{{key: lead + last, weight: 1.0}}
+		if fuzzyEnabled {
+			for _, qv := range fuzzy.ExpandQuery(strings.Join(subSyls[:len(subSyls)-1], "'"), true, fuzzyRules, 4) {
+				if qv.FullKey == lead {
+					continue
+				}
+				pvs = append(pvs, prefVar{key: qv.FullKey + last, weight: qv.Weight})
+			}
+		}
+		for _, pv := range pvs {
+			idx := sort.SearchStrings(d.pinyinKeys, pv.key)
+			scanned := 0
+			for i := idx; i < len(d.pinyinKeys) && scanned < 20; i++ {
+				k := d.pinyinKeys[i]
+				if !strings.HasPrefix(k, pv.key) {
+					break
+				}
+				scanned++
+				entries := d.pinyinMap[k]
+				maxAdd := len(entries)
+				if maxAdd > 3 {
+					maxAdd = 3
+				}
+				uBucket := d.userFreq["pinyin"][k]
+				for _, e := range entries[:maxAdd] {
+					if utf8.RuneCountInString(e.word) != len(subSyls) {
+						continue
+					}
+					scale := 0.85
+					if pv.weight < 0.99 {
+						scale = 0.75
+					}
+					sc := (float64(e.weight) + float64(uBucket[e.word])) * pv.weight * scale
+					if sc > bestScore {
+						bestScore = sc
+						bestWord = e.word
+					}
+				}
+			}
+		}
+		if bestWord != "" {
+			return bestWord, bestScore, true
+		}
+		return "", 0, false
+	}
+
+	// 3. 单音节尾部前缀（如 "j" / "zh" / "ko"）
+	if len(subSyls) != 1 {
+		return "", 0, false
+	}
+	pk := subSyls[0]
+	idx := sort.SearchStrings(d.pinyinKeys, pk)
+	scanned := 0
+	for i := idx; i < len(d.pinyinKeys) && scanned < 28; i++ {
+		k := d.pinyinKeys[i]
+		if !strings.HasPrefix(k, pk) {
+			break
+		}
+		scanned++
+		if !fuzzy.ValidSyllables[k] {
+			continue
+		}
+		entries := d.pinyinMap[k]
+		maxAdd := len(entries)
+		if maxAdd > 2 {
+			maxAdd = 2
+		}
+		uBucket := d.userFreq["pinyin"][k]
+		for _, e := range entries[:maxAdd] {
+			if utf8.RuneCountInString(e.word) != 1 {
+				continue
+			}
+			sc := (float64(e.weight) + float64(uBucket[e.word])) * 0.75
+			if sc > bestScore {
+				bestScore = sc
+				bestWord = e.word
+			}
+		}
+	}
+	if bestWord != "" {
+		return bestWord, bestScore, true
+	}
+	return "", 0, false
+}
+
+func (d *Dictionary) composeSentenceLocked(syls []string, fuzzyEnabled bool, fuzzyRules map[string]bool) (string, float64, bool, bool) {
 	n := len(syls)
 	if n < 2 || n > 16 {
-		return "", 0, false
+		return "", 0, false, false
 	}
 
 	dpScore := make([]float64, n+1)
 	dpText := make([]string, n+1)
 	dpOK := make([]bool, n+1)
+	dpUsedPrefix := make([]bool, n+1)
 	dpOK[0] = true
 
 	for i := 0; i < n; i++ {
@@ -935,8 +1079,18 @@ func (d *Dictionary) composeSentenceLocked(syls []string, fuzzyEnabled bool, fuz
 			} else {
 				subVars = fuzzy.ExpandQuery(strings.Join(syls[i:i+span], "'"), fuzzyEnabled, fuzzyRules, 8)
 			}
+			spanBonus := 0.0
+			if span == 2 {
+				spanBonus = 4800.0
+			} else if span == 3 {
+				spanBonus = 9500.0
+			} else if span >= 4 {
+				spanBonus = 14500.0
+			}
+
 			bestWord := ""
 			bestW := -1.0
+			usedPrefix := false
 			for _, sv := range subVars {
 				entries := d.pinyinMap[sv.FullKey]
 				if len(entries) == 0 {
@@ -955,14 +1109,6 @@ func (d *Dictionary) composeSentenceLocked(syls []string, fuzzyEnabled bool, fuz
 						}
 					}
 				}
-				spanBonus := 0.0
-				if span == 2 {
-					spanBonus = 3200.0
-				} else if span == 3 {
-					spanBonus = 6500.0
-				} else if span >= 4 {
-					spanBonus = 10000.0
-				}
 				// 跨度奖励不参与模糊权重衰减：否则整句 DP 会偏向「全精确低声调字拼凑」，
 				// 而不是「我是 / 南方」这类高频模糊词，导致 wosilanfangren 拼不出「我是南方人」。
 				sc := float64(top.weight+userBonus)*sv.Weight + spanBonus
@@ -971,21 +1117,38 @@ func (d *Dictionary) composeSentenceLocked(syls []string, fuzzyEnabled bool, fuz
 					bestWord = top.word
 				}
 			}
+			if bestWord == "" && i > 0 && i+span == n && span <= 2 {
+				if pw, pScore, ok := d.bestTrailingPrefixLocked(syls[i:i+span], fuzzyEnabled, fuzzyRules); ok {
+					bestWord = pw
+					prefSpanBonus := spanBonus
+					if span >= 2 {
+						prefSpanBonus = spanBonus * 0.72
+					}
+					bestW = pScore + prefSpanBonus
+					usedPrefix = true
+				}
+			}
 			if bestWord != "" {
 				nextScore := dpScore[i] + bestW
 				if !dpOK[i+span] || nextScore > dpScore[i+span] {
 					dpOK[i+span] = true
 					dpScore[i+span] = nextScore
 					dpText[i+span] = dpText[i] + bestWord
+					dpUsedPrefix[i+span] = dpUsedPrefix[i] || usedPrefix
 				}
 			}
 		}
 	}
 
-	if !dpOK[n] || dpText[n] == "" {
-		return "", 0, false
+	if dpOK[n] && dpText[n] != "" {
+		return dpText[n], dpScore[n], !dpUsedPrefix[n], true
 	}
-	return dpText[n], dpScore[n], true
+	for reach := n - 1; reach >= 1; reach-- {
+		if dpOK[reach] && dpText[reach] != "" {
+			return dpText[reach], dpScore[reach] * 0.7, false, true
+		}
+	}
+	return "", 0, false, false
 }
 
 // QueryPinyin 查询拼音候选词（支持全拼、简拼、12 组模糊音、O(log N) 前缀联想与动态规划整句组词）。
@@ -1067,6 +1230,7 @@ func (d *Dictionary) QueryPinyin(rawCode string, fuzzyEnabled bool, fuzzyRules m
 	if len(paths) > 0 {
 		bestSentence := ""
 		bestDPScore := -1.0
+		bestComplete := false
 		maxTry := len(paths)
 		if maxTry > 2 {
 			maxTry = 2
@@ -1075,23 +1239,28 @@ func (d *Dictionary) QueryPinyin(rawCode string, fuzzyEnabled bool, fuzzyRules m
 			if len(p) < 2 {
 				continue
 			}
-			if sentence, dpScore, ok := d.composeSentenceLocked(p, fuzzyEnabled, fuzzyRules); ok {
-				if dpScore > bestDPScore {
+			if sentence, dpScore, complete, ok := d.composeSentenceLocked(p, fuzzyEnabled, fuzzyRules); ok {
+				if (complete && !bestComplete) || (complete == bestComplete && dpScore > bestDPScore) {
 					bestDPScore = dpScore
 					bestSentence = sentence
+					bestComplete = complete
 				}
 			}
 		}
 		if bestSentence != "" {
 			if _, exists := res[bestSentence]; !exists {
 				normScore := 1800.0 + bestDPScore*0.05
+				hint := "联想"
+				if bestComplete {
+					hint = "整句"
+				}
 				res[bestSentence] = Candidate{
 					Text:     bestSentence,
 					Code:     cleanKey,
 					Source:   "pinyin",
 					Score:    normScore,
-					Hint:     "整句",
-					Composed: true,
+					Hint:     hint,
+					Composed: bestComplete,
 				}
 			}
 		}

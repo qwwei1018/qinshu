@@ -192,6 +192,49 @@ func TestContinuousTwoWordCompositionWithOnShorthand(t *testing.T) {
 	}
 }
 
+func TestIncrementalTypingNeverBlankForContinuousWords(t *testing.T) {
+	d, _ := setupTestDict(t)
+	rules := config.DefaultFuzzyRules()
+
+	for _, full := range []string{"panzhongjiankong", "panzhonjiankong"} {
+		for k := 2; k <= len(full); k++ {
+			prefix := full[:k]
+			cands := d.QueryPinyin(prefix, true, rules, false, 10)
+			if len(cands) == 0 {
+				t.Fatalf("QueryPinyin(%q) returned empty candidates mid-typing!", prefix)
+			}
+		}
+	}
+
+	cMid := d.QueryPinyin("panzhongj", true, rules, false, 10)
+	if len(cMid) == 0 || !strings.HasPrefix(cMid[0].Text, "盘中") {
+		t.Fatalf("QueryPinyin(\"panzhongj\"): expected #1 starting with '盘中', got %+v", cMid)
+	}
+
+	for _, half := range []string{"panzhongjiank", "panzhonjiank"} {
+		cPred := d.QueryPinyin(half, true, rules, false, 10)
+		if len(cPred) == 0 || !strings.HasPrefix(cPred[0].Text, "盘中") || cPred[0].Composed {
+			t.Fatalf("QueryPinyin(%q): expected predicted '盘中...' (Composed=false), got %+v", half, cPred)
+		}
+	}
+
+	for _, halfKo := range []string{"panzhongjianko", "panzhonjianko"} {
+		cPred := d.QueryPinyin(halfKo, true, rules, false, 10)
+		if len(cPred) == 0 || cPred[0].Text != "盘中监控" || cPred[0].Composed {
+			t.Fatalf("QueryPinyin(%q): expected predicted '盘中监控' (Composed=false), got %+v", halfKo, cPred)
+		}
+	}
+
+	cFull := d.QueryPinyin("panzhongjiankong", true, rules, false, 10)
+	if len(cFull) == 0 || cFull[0].Text != "盘中监控" || !cFull[0].Composed {
+		t.Fatalf("QueryPinyin(\"panzhongjiankong\"): expected '盘中监控' (Composed=true), got %+v", cFull)
+	}
+
+	if wubiCands := d.QueryPinyin("pvhj", true, rules, false, 10); len(wubiCands) != 0 {
+		t.Fatalf("expected no pinyin candidates for 4-code wubi 'pvhj', got %+v", wubiCands)
+	}
+}
+
 func TestWubiMultiCharProjectsToPinyinSync(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "wubi86.txt"), []byte("a 工\npvhj 安卓\n"), 0o644); err != nil {
