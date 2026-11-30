@@ -174,6 +174,14 @@ func TestAnzuoFuzzyDirectMatch(t *testing.T) {
 	}
 }
 
+func TestHuizhouDirectMatch(t *testing.T) {
+	d, _ := setupTestDict(t)
+	cands := d.QueryPinyin("huizhou", true, config.DefaultFuzzyRules(), false, 10)
+	if len(cands) == 0 || cands[0].Text != "惠州" {
+		t.Fatalf("expected '惠州' as #1 for 'huizhou', got %+v", cands)
+	}
+}
+
 func TestWubiMultiCharProjectsToPinyinSync(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "wubi86.txt"), []byte("a 工\npvhj 安卓\n"), 0o644); err != nil {

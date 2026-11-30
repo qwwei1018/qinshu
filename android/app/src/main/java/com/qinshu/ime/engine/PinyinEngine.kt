@@ -369,26 +369,44 @@ class PinyinEngine(
                 val pyRes = queryQwertyPinyin(locked)
                 return pyRes.copy(t9Syllables = sylList, composingDisplay = locked)
             }
-            val res = ArrayList<Candidate>()
+            val lockedMap = LinkedHashMap<String, Candidate>(32)
+            fun putLocked(c: Candidate) {
+                val prev = lockedMap[c.text]
+                if (prev == null || c.score > prev.score) lockedMap[c.text] = c
+            }
+
+            val restPinyins = FuzzyPinyin.expandT9ToPinyinCandidates(restDigits, fuzzyEnabled, fuzzyRules, 20)
+            for ((restPy, rw) in restPinyins) {
+                val fullPy = locked + restPy
+                userStore.queryPhrases(fullPy).forEach(::putLocked)
+                val uMap = userStore.getUserFreqs("pinyin", fullPy).associateBy { it.word }
+                dict.lookupPinyin(fullPy, 12).forEach { e ->
+                    val ub = uMap[e.word]?.let { userStore.effectiveBonus(it) } ?: 0.0
+                    putLocked(Candidate(e.word, fullPy, "t9", (e.weight.toDouble() + ub) * rw + T9_BASE_BONUS + 2000.0))
+                }
+                for ((w, item) in uMap) {
+                    putLocked(Candidate(w, fullPy, "t9", (8000.0 + userStore.effectiveBonus(item)) * rw + T9_BASE_BONUS + 2000.0))
+                }
+            }
+
+            if (lockedMap.size < 6 && restPinyins.isNotEmpty()) {
+                val prefKey = locked + restPinyins.first().first
+                dict.lookupPinyinPrefix(prefKey, 4, 2).forEach { (fullK, e) ->
+                    putLocked(Candidate(e.word, fullK, "t9", e.weight.toDouble() * 0.65 + T9_BASE_BONUS))
+                }
+            }
+
             val lockedUser = userStore.getUserFreqs("pinyin", locked).associateBy { it.word }
             dict.lookupPinyin(locked, 8).forEach { e ->
                 val ub = lockedUser[e.word]?.let { userStore.effectiveBonus(it) } ?: 0.0
-                res.add(Candidate(e.word, locked, "t9", e.weight.toDouble() + ub + 2000.0))
+                putLocked(Candidate(e.word, locked, "t9", (e.weight.toDouble() + ub) * 0.5))
             }
             for ((w, item) in lockedUser) {
-                res.add(Candidate(w, locked, "t9", 8000.0 + userStore.effectiveBonus(item) + 2000.0))
+                putLocked(Candidate(w, locked, "t9", (8000.0 + userStore.effectiveBonus(item)) * 0.5))
             }
-            val t9UserMap = userStore.getUserFreqsByT9(digits).associateBy { it.item.word }
-            dict.lookupT9(digits, 12).forEach { e ->
-                val u = t9UserMap[e.word]
-                val ub = u?.let { userStore.effectiveBonus(it.item) } ?: 0.0
-                res.add(Candidate(e.word, u?.code ?: digits, "t9", e.weight.toDouble() + ub))
-            }
-            for (u in t9UserMap.values) {
-                res.add(Candidate(u.item.word, u.code, "t9", 8000.0 + userStore.effectiveBonus(u.item)))
-            }
+
             return EngineResult(
-                candidates = res.distinctBy { it.text }.sortedByDescending { it.score }.take(24),
+                candidates = lockedMap.values.sortedByDescending { it.score }.take(24),
                 t9Syllables = sylList,
                 composingDisplay = "$locked'$restDigits",
             )

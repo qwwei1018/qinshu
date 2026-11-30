@@ -355,6 +355,59 @@ object FuzzyPinyin {
             .take(maxVariants)
     }
 
+    /**
+     * 将九宫格剩余数字串直接展开为合法拼音串列表（用于左侧锁音节精准筛词，如锁 hui + 9468 -> zhou/zou）。
+     */
+    fun expandT9ToPinyinCandidates(
+        digits: String,
+        enabled: Boolean,
+        rules: Map<String, Boolean>,
+        maxResults: Int = 24,
+    ): List<Pair<String, Double>> {
+        val clean = digits.replace("'", "")
+        if (clean.isEmpty()) return emptyList()
+
+        val out = LinkedHashMap<String, Double>()
+        for (path in segmentT9(clean, 4)) {
+            var cur = listOf("" to 1.0)
+            for (seg in path) {
+                val sylAlts = LinkedHashMap<String, Double>()
+                t9ToSyllables[seg]?.take(6)?.forEach { syl ->
+                    if ((sylAlts[syl] ?: 0.0) < 1.0) sylAlts[syl] = 1.0
+                    if (enabled) {
+                        expandSyllable(syl, true, rules)
+                            .take(4)
+                            .filter { validSyllables.contains(it.fullKey) }
+                            .forEach { fv ->
+                                if ((sylAlts[fv.fullKey] ?: 0.0) < fv.weight) {
+                                    sylAlts[fv.fullKey] = fv.weight
+                                }
+                            }
+                    }
+                }
+                if (sylAlts.isEmpty()) {
+                    cur = emptyList()
+                    break
+                }
+                val next = ArrayList<Pair<String, Double>>()
+                for ((prefix, pw) in cur) {
+                    for ((syl, sw) in sylAlts) {
+                        next.add((prefix + syl) to (pw * sw))
+                    }
+                }
+                next.sortByDescending { it.second }
+                cur = if (next.size > maxResults) next.subList(0, maxResults) else next
+            }
+            for ((py, w) in cur) {
+                if ((out[py] ?: 0.0) < w) out[py] = w
+            }
+        }
+        return out.entries
+            .map { it.key to it.value }
+            .sortedByDescending { it.second }
+            .take(maxResults)
+    }
+
     private fun segmentT9(digits: String, maxPaths: Int): List<List<String>> {
         val n = digits.length
         val res = ArrayList<List<String>>()

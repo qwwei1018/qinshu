@@ -253,8 +253,8 @@ func loadPinyin(path string) (pinyinMap, initialsMap, t9Map map[string][]rawEntr
 			}
 		}
 
-		// 九宫格 T9 索引：所有单音节 + 高频多音节词（最多 16 键）
-		if len(fullKey) <= 16 && (len(syls) == 1 || rawWeight >= 800) {
+		// 九宫格 T9 索引：所有单音节 + 2~4 字常用词全收录 + 5 字及以上高频词（最多 16 键）
+		if len(fullKey) <= 16 && (len(syls) == 1 || (len(syls) <= 4 && rawWeight >= 100) || rawWeight >= 500) {
 			if t9 := stringToT9(fullKey); t9 != "" {
 				t9Map[t9] = append(t9Map[t9], entry)
 			}
