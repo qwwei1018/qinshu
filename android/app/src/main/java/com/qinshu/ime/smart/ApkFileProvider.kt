@@ -12,7 +12,7 @@ import java.io.FileNotFoundException
 
 /**
  * 零第三方依赖的只读更新包 FileProvider（替代 AndroidX FileProvider），
- * 仅允许系统包安装器只读访问 cache/updates/*.apk。
+ * 仅允许系统包安装器只读访问 cache/updates 目录下的 .apk 文件。
  */
 class ApkFileProvider : ContentProvider() {
 
@@ -88,3 +88,4 @@ class ApkFileProvider : ContentProvider() {
             .build()
     }
 }
+
