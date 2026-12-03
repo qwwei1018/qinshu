@@ -150,8 +150,13 @@ class QinShuImeService : InputMethodService() {
                 override fun onChar(ch: Char) = handleCharInput(ch)
                 override fun onBackspace() = handleBackspace()
                 override fun onClearBuffer() {
+                    val hadBuffer = engine.hasBuffer()
                     engine.clear()
-                    currentInputConnection?.setComposingText("", 1)
+                    engine.resetPhraseContext()
+                    if (hadBuffer) {
+                        currentInputConnection?.setComposingText("", 1)
+                        currentInputConnection?.finishComposingText()
+                    }
                     updateCandidatesFromEngine()
                 }
                 override fun onEnter() = handleEnter()
@@ -218,6 +223,9 @@ class QinShuImeService : InputMethodService() {
         applyCurrentTheme()
         applyDisplayPrefs()
         keyboardView?.setState(engine.layoutMode, engine.languageMode)
+        if (!engine.hasBuffer()) {
+            keyboardView?.setT9Syllables(emptyList())
+        }
         inspectSmartSources()
         refreshIdleBarIfNeeded()
     }
@@ -226,6 +234,7 @@ class QinShuImeService : InputMethodService() {
         super.onFinishInputView(finishingInput)
         engine.clear()
         engine.resetPhraseContext()
+        keyboardView?.setT9Syllables(emptyList())
         releaseOverlayPanels()
     }
 

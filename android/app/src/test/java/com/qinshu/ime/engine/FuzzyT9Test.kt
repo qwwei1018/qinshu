@@ -56,5 +56,19 @@ class FuzzyT9Test {
             FuzzyPinyin.syllablesByPrefix["ko"].orEmpty(),
         )
     }
+
+    @Test
+    fun t97426IncludesShaoAndFuzzySao() {
+        val rules = FuzzyPinyin.defaultFuzzyRules()
+        val exact = FuzzyPinyin.t9ToSyllables["7426"].orEmpty()
+        assertTrue("expected shao in $exact", exact.contains("shao"))
+        assertTrue("expected >5 syllables in $exact", exact.size >= 6)
+
+        val fuzzy = FuzzyPinyin.expandSyllable("shao", true, rules).map { it.fullKey }
+        assertTrue("expected sao in $fuzzy", fuzzy.contains("sao"))
+
+        val t9Vars = FuzzyPinyin.expandT9Digits("7426", true, rules).map { it.first }
+        assertTrue("expected 726 (sao) in $t9Vars", t9Vars.contains("726"))
+    }
 }
 

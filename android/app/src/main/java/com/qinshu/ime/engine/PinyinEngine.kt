@@ -40,6 +40,7 @@ class PinyinEngine(
 
     private val buffer = StringBuilder()
     private var lockedT9Syllable: String? = null
+    private var lockedT9DigitLen: Int = 0
     private var smartMode: String = ""
     private var lastZhCode: String = ""
     private var lastZhText: String = ""
@@ -58,11 +59,32 @@ class PinyinEngine(
     fun clear() {
         buffer.setLength(0)
         lockedT9Syllable = null
+        lockedT9DigitLen = 0
         smartMode = ""
     }
 
     fun lockT9Syllable(syl: String) {
-        lockedT9Syllable = if (lockedT9Syllable == syl) null else syl
+        if (lockedT9Syllable == syl) {
+            lockedT9Syllable = null
+            lockedT9DigitLen = 0
+        } else {
+            lockedT9Syllable = syl
+            lockedT9DigitLen = resolveT9LockedDigitLen(buffer.toString().replace("'", ""), syl)
+        }
+    }
+
+    private fun resolveT9LockedDigitLen(digits: String, syl: String): Int {
+        val exactT9 = FuzzyPinyin.stringToT9(syl)
+        if (exactT9.isNotEmpty() && digits.startsWith(exactT9)) return exactT9.length
+        val maxPrefix = minOf(6, digits.length)
+        for (len in maxPrefix downTo 1) {
+            val sub = digits.substring(0, len)
+            val matched = FuzzyPinyin.t9ToSyllables[sub].orEmpty().any { base ->
+                FuzzyPinyin.expandSyllable(base, fuzzyEnabled, fuzzyRules).any { it.fullKey == syl }
+            }
+            if (matched) return len
+        }
+        return syl.length
     }
 
     fun appendChar(ch: Char): EngineResult {
@@ -87,8 +109,9 @@ class PinyinEngine(
         if (buffer.isEmpty()) return EngineResult(emptyList())
         if (layoutMode == LayoutMode.T9 && lockedT9Syllable != null) {
             val cur = buffer.toString()
-            if (cur.length <= lockedT9Syllable!!.length) {
+            if (cur.length <= lockedT9DigitLen) {
                 lockedT9Syllable = null
+                lockedT9DigitLen = 0
                 return query()
             }
         }
@@ -100,8 +123,9 @@ class PinyinEngine(
         val cur = buffer.toString()
         if (smartMode == "email" && !cur.contains('@')) smartMode = ""
         if (smartMode == "url" && !cur.contains("://") && !cur.lowercase().startsWith("www.")) smartMode = ""
-        if (lockedT9Syllable != null && cur.length < lockedT9Syllable!!.length) {
+        if (lockedT9Syllable != null && cur.length < lockedT9DigitLen) {
             lockedT9Syllable = null
+            lockedT9DigitLen = 0
         }
         return query()
     }
@@ -419,14 +443,23 @@ class PinyinEngine(
         val maxPrefix = minOf(6, digits.length)
         for (len in maxPrefix downTo 1) {
             val sub = digits.substring(0, len)
-            FuzzyPinyin.t9ToSyllables[sub]?.forEach { leftSyllables.add(it) }
-            if (leftSyllables.size >= 8) break
+            val exactList = FuzzyPinyin.t9ToSyllables[sub].orEmpty()
+            exactList.forEach { leftSyllables.add(it) }
+            if (fuzzyEnabled && exactList.isNotEmpty()) {
+                for (syl in exactList) {
+                    FuzzyPinyin.expandSyllable(syl, true, fuzzyRules)
+                        .filter { FuzzyPinyin.validSyllables.contains(it.fullKey) }
+                        .forEach { leftSyllables.add(it.fullKey) }
+                }
+            }
+            if (leftSyllables.size >= 12) break
         }
         val sylList = leftSyllables.toList()
 
         val locked = lockedT9Syllable
-        if (locked != null && digits.startsWith(FuzzyPinyin.stringToT9(locked))) {
-            val restDigits = digits.substring(locked.length)
+        val lockedLen = lockedT9DigitLen
+        if (locked != null && lockedLen > 0 && digits.length >= lockedLen) {
+            val restDigits = digits.substring(lockedLen)
             if (restDigits.isEmpty()) {
                 val pyRes = queryQwertyPinyin(locked)
                 return pyRes.copy(t9Syllables = sylList, composingDisplay = locked)
@@ -522,7 +555,7 @@ class PinyinEngine(
         }
 
         // 左侧音节同步做模糊音展开并叠加用户词频
-        sylList.take(3).forEach { syl ->
+        sylList.take(8).forEach { syl ->
             FuzzyPinyin.expandSyllable(syl, fuzzyEnabled, fuzzyRules).take(4).forEach { fv ->
                 val sylUser = userStore.getUserFreqs("pinyin", fv.fullKey).associateBy { it.word }
                 dict.lookupPinyin(fv.fullKey, 4).forEach { e ->

@@ -88,6 +88,13 @@ class KeyboardCanvasView(context: Context) : View(context) {
         get() = page == KeyboardPage.NUM_SYM
 
     private val keys = ArrayList<KeySpec>(44)
+    private val t9SylKeys = ArrayList<KeySpec>(16)
+    private val t9SylAreaRect = RectF()
+    private var t9ScrollY = 0f
+    private var t9MaxScrollY = 0f
+    private var t9TouchInSylArea = false
+    private var scrollingT9Syl = false
+    private var lastSlideY = 0f
     private var pressedKey: KeySpec? = null
     private var downX = 0f
     private var downY = 0f
@@ -154,7 +161,8 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
     fun setT9Syllables(list: List<String>) {
         if (t9Syllables != list) {
-            t9Syllables = list.take(5)
+            t9Syllables = list.toList()
+            t9ScrollY = 0f
             if (page == KeyboardPage.T9) {
                 rebuildKeys()
                 invalidate()
@@ -175,6 +183,9 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
     private fun rebuildKeys() {
         keys.clear()
+        t9SylKeys.clear()
+        t9SylAreaRect.setEmpty()
+        t9MaxScrollY = 0f
         val fullW = width.toFloat()
         val h = height.toFloat()
         if (fullW <= 0f || h <= 0f) return
@@ -285,11 +296,16 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
         val sylAreaH = h - rowH - gap * 3
         val sylList = if (t9Syllables.isNotEmpty()) t9Syllables else listOf("，", "。", "？", "！", "@")
-        val sylH = (sylAreaH - gap * (sylList.size - 1)) / sylList.size
+        val visibleCount = minOf(5, sylList.size)
+        val sylH = (sylAreaH - gap * (visibleCount - 1)) / visibleCount
+        t9SylAreaRect.set(xOff + gap, gap, xOff + gap + leftColW, gap + sylAreaH)
+        val totalSylH = sylList.size * (sylH + gap) - gap
+        t9MaxScrollY = (totalSylH - sylAreaH).coerceAtLeast(0f)
+        t9ScrollY = t9ScrollY.coerceIn(0f, t9MaxScrollY)
         sylList.forEachIndexed { i, s ->
             val y = gap + i * (sylH + gap)
             val isSyl = t9Syllables.isNotEmpty()
-            keys.add(
+            t9SylKeys.add(
                 KeySpec(
                     label = s,
                     action = if (isSyl) KeyAction.T9_SYLLABLE else KeyAction.CHAR,
@@ -387,30 +403,36 @@ class KeyboardCanvasView(context: Context) : View(context) {
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
 
         for (k in keys) {
-            val isPressed = k === pressedKey
-            keyPaint.color = when {
-                k.isAccent -> theme.keyAccentBg
-                k.isFn -> theme.keyFnBg
-                else -> theme.keyBg
-            }
-            keyPaint.alpha = if (isPressed) 185 else 255
-            canvas.drawRoundRect(k.rect, keyRadius, keyRadius, keyPaint)
+            drawKeySpec(canvas, k)
+        }
 
-            textPaint.color = if (k.isAccent) 0xFFFFFFFF.toInt() else theme.keyText
-            textPaint.textSize = when {
-                k.label.length >= 3 -> 14f * density
-                page == KeyboardPage.T9 && k.subLabel.isNotEmpty() -> 15f * density
-                else -> 18f * density
+        if (page == KeyboardPage.T9 && t9SylKeys.isNotEmpty()) {
+            canvas.save()
+            canvas.clipRect(t9SylAreaRect)
+            canvas.translate(0f, -t9ScrollY)
+            for (k in t9SylKeys) {
+                drawKeySpec(canvas, k)
             }
-            val fm = textPaint.fontMetrics
-            val cy = k.rect.centerY() - (fm.ascent + fm.descent) / 2f
-            if (k.subLabel.isNotEmpty()) {
-                subPaint.color = if (k.isAccent) 0xFFE2E8F0.toInt() else theme.keySubText
-                subPaint.textSize = 10.5f * density
-                canvas.drawText(k.subLabel, k.rect.centerX(), k.rect.top + 13f * density, subPaint)
-                canvas.drawText(k.label, k.rect.centerX(), cy + 5f * density, textPaint)
-            } else {
-                canvas.drawText(k.label, k.rect.centerX(), cy, textPaint)
+            canvas.restore()
+
+            if (t9MaxScrollY > 0f) {
+                val trackH = t9SylAreaRect.height()
+                val totalH = trackH + t9MaxScrollY
+                val thumbH = (trackH * (trackH / totalH)).coerceAtLeast(14f * density)
+                val thumbY = t9SylAreaRect.top + (trackH - thumbH) * (t9ScrollY / t9MaxScrollY)
+                keyPaint.color = theme.keySubText
+                keyPaint.alpha = 110
+                val barW = 2.5f * density
+                canvas.drawRoundRect(
+                    t9SylAreaRect.right - barW - 1.5f * density,
+                    thumbY,
+                    t9SylAreaRect.right - 1.5f * density,
+                    thumbY + thumbH,
+                    barW / 2f,
+                    barW / 2f,
+                    keyPaint,
+                )
+                keyPaint.alpha = 255
             }
         }
 
@@ -444,8 +466,11 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 downX = event.x
                 downY = event.y
                 lastSlideX = event.x
+                lastSlideY = event.y
                 slidingCursor = false
                 swipedBackspace = false
+                scrollingT9Syl = false
+                t9TouchInSylArea = (page == KeyboardPage.T9 && t9MaxScrollY > 0f && t9SylAreaRect.contains(event.x, event.y))
                 shiftLongPressed = false
                 removeCallbacks(shiftLongPressRunnable)
                 pressedKey = findKey(event.x, event.y)
@@ -459,6 +484,19 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
+                if (t9TouchInSylArea) {
+                    if (!scrollingT9Syl && abs(event.y - downY) > 8f * density) {
+                        scrollingT9Syl = true
+                        pressedKey = null
+                    }
+                    if (scrollingT9Syl) {
+                        val dy = event.y - lastSlideY
+                        t9ScrollY = (t9ScrollY - dy).coerceIn(0f, t9MaxScrollY)
+                        lastSlideY = event.y
+                        invalidate()
+                        return true
+                    }
+                }
                 val pk = pressedKey ?: return true
                 val dx = event.x - lastSlideX
                 if (pk.action == KeyAction.SHIFT && !pk.rect.contains(event.x, event.y)) {
@@ -482,8 +520,11 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 removeCallbacks(shiftLongPressRunnable)
                 val pk = pressedKey
                 pressedKey = null
+                val wasScrollingSyl = scrollingT9Syl
+                scrollingT9Syl = false
+                t9TouchInSylArea = false
                 invalidate()
-                if (pk != null && !slidingCursor && !swipedBackspace && !(pk.action == KeyAction.SHIFT && shiftLongPressed)) {
+                if (pk != null && !slidingCursor && !swipedBackspace && !wasScrollingSyl && !(pk.action == KeyAction.SHIFT && shiftLongPressed)) {
                     dispatchKey(pk)
                 }
                 return true
@@ -491,6 +532,8 @@ class KeyboardCanvasView(context: Context) : View(context) {
             MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(shiftLongPressRunnable)
                 pressedKey = null
+                scrollingT9Syl = false
+                t9TouchInSylArea = false
                 invalidate()
                 return true
             }
@@ -537,6 +580,39 @@ class KeyboardCanvasView(context: Context) : View(context) {
         }
     }
 
-    private fun findKey(x: Float, y: Float): KeySpec? =
-        keys.firstOrNull { it.rect.contains(x, y) }
+    private fun drawKeySpec(canvas: Canvas, k: KeySpec) {
+        val isPressed = k === pressedKey
+        keyPaint.color = when {
+            k.isAccent -> theme.keyAccentBg
+            k.isFn -> theme.keyFnBg
+            else -> theme.keyBg
+        }
+        keyPaint.alpha = if (isPressed) 185 else 255
+        canvas.drawRoundRect(k.rect, keyRadius, keyRadius, keyPaint)
+
+        textPaint.color = if (k.isAccent) 0xFFFFFFFF.toInt() else theme.keyText
+        textPaint.textSize = when {
+            k.label.length >= 3 -> 14f * density
+            page == KeyboardPage.T9 && k.subLabel.isNotEmpty() -> 15f * density
+            else -> 18f * density
+        }
+        val fm = textPaint.fontMetrics
+        val cy = k.rect.centerY() - (fm.ascent + fm.descent) / 2f
+        if (k.subLabel.isNotEmpty()) {
+            subPaint.color = if (k.isAccent) 0xFFE2E8F0.toInt() else theme.keySubText
+            subPaint.textSize = 10.5f * density
+            canvas.drawText(k.subLabel, k.rect.centerX(), k.rect.top + 13f * density, subPaint)
+            canvas.drawText(k.label, k.rect.centerX(), cy + 5f * density, textPaint)
+        } else {
+            canvas.drawText(k.label, k.rect.centerX(), cy, textPaint)
+        }
+    }
+
+    private fun findKey(x: Float, y: Float): KeySpec? {
+        if (page == KeyboardPage.T9 && t9SylAreaRect.contains(x, y)) {
+            val adjY = y + t9ScrollY
+            t9SylKeys.firstOrNull { it.rect.contains(x, adjY) }?.let { return it }
+        }
+        return keys.firstOrNull { it.rect.contains(x, y) }
+    }
 }
