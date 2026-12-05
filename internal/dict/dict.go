@@ -132,6 +132,147 @@ func (d *Dictionary) PhrasesPath() string {
 	return d.phrasesPath
 }
 
+// UserPinyinEntry 表示用户在设置窗口里添加的一条个人拼音词条。
+type UserPinyinEntry struct {
+	Word   string
+	Pinyin string
+	Weight int
+}
+
+func normalizeUserPinyinCode(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	for _, r := range s {
+		if r >= 'a' && r <= 'z' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func parseUserPinyinLine(line string) (UserPinyinEntry, bool) {
+	line = strings.TrimSpace(strings.TrimPrefix(line, "\ufeff"))
+	if line == "" || strings.HasPrefix(line, "#") {
+		return UserPinyinEntry{}, false
+	}
+	cols := strings.FieldsFunc(line, func(r rune) bool { return r == '\t' || r == ' ' })
+	if len(cols) < 2 {
+		return UserPinyinEntry{}, false
+	}
+	weight := 3000
+	if len(cols) >= 3 {
+		if w, err := strconv.Atoi(cols[2]); err == nil {
+			weight = w
+		}
+	}
+	code := normalizeUserPinyinCode(cols[1])
+	if code == "" {
+		return UserPinyinEntry{}, false
+	}
+	return UserPinyinEntry{Word: strings.TrimSpace(cols[0]), Pinyin: code, Weight: weight}, true
+}
+
+func (d *Dictionary) userPinyinPath() string {
+	return filepath.Join(d.userDataDir, "pinyin_extra.txt")
+}
+
+func (d *Dictionary) readUserPinyinEntriesLocked() []UserPinyinEntry {
+	f, err := os.Open(d.userPinyinPath())
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	var out []UserPinyinEntry
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		if e, ok := parseUserPinyinLine(sc.Text()); ok && e.Word != "" {
+			out = append(out, e)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil
+	}
+	return out
+}
+
+func (d *Dictionary) writeUserPinyinEntriesLocked(entries []UserPinyinEntry) error {
+	if err := os.MkdirAll(d.userDataDir, 0o755); err != nil {
+		return err
+	}
+	var b strings.Builder
+	b.WriteString("# Qin书个人常用词库：每行 词语<TAB>拼音<TAB>权重\n")
+	for _, e := range entries {
+		b.WriteString(e.Word)
+		b.WriteByte('\t')
+		b.WriteString(e.Pinyin)
+		b.WriteByte('\t')
+		b.WriteString(strconv.Itoa(e.Weight))
+		b.WriteByte('\n')
+	}
+	return os.WriteFile(d.userPinyinPath(), []byte(b.String()), 0o644)
+}
+
+// UserPinyinEntries 返回个人常用词库中的全部词条。
+func (d *Dictionary) UserPinyinEntries() []UserPinyinEntry {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.readUserPinyinEntriesLocked()
+}
+
+// AddPinyinEntry 添加或更新一条个人拼音词条，并立即重载词库。
+func (d *Dictionary) AddPinyinEntry(word, pinyin string, weight int) error {
+	word = strings.TrimSpace(word)
+	code := normalizeUserPinyinCode(pinyin)
+	if word == "" || code == "" {
+		return fmt.Errorf("词语和拼音都不能为空")
+	}
+	if weight <= 0 {
+		weight = 3000
+	}
+	if weight > 15000 {
+		weight = 15000
+	}
+	d.mu.Lock()
+	entries := d.readUserPinyinEntriesLocked()
+	kept := make([]UserPinyinEntry, 0, len(entries)+1)
+	for _, e := range entries {
+		if e.Word == word && e.Pinyin == code {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	kept = append(kept, UserPinyinEntry{Word: word, Pinyin: code, Weight: weight})
+	err := d.writeUserPinyinEntriesLocked(kept)
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	d.Reload()
+	return nil
+}
+
+// RemovePinyinEntry 删除一条个人拼音词条，并立即重载词库。
+func (d *Dictionary) RemovePinyinEntry(word, pinyin string) error {
+	word = strings.TrimSpace(word)
+	code := normalizeUserPinyinCode(pinyin)
+	d.mu.Lock()
+	entries := d.readUserPinyinEntriesLocked()
+	kept := make([]UserPinyinEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.Word == word && e.Pinyin == code {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	err := d.writeUserPinyinEntriesLocked(kept)
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	d.Reload()
+	return nil
+}
+
 // Stats 返回当前已加载词库的条目统计。
 func (d *Dictionary) Stats() Stats {
 	d.mu.RLock()

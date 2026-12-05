@@ -14,7 +14,7 @@ import (
 
 const (
 	AppName    = "Qin书"
-	AppVersion = "2.0.12"
+	AppVersion = "2.0.13"
 
 	ModeMixed  = "mixed"  // 五笔拼音混输（参考万能五笔）
 	ModeWubi   = "wubi"   // 纯五笔86

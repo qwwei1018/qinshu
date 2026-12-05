@@ -212,4 +212,10 @@ class PrefsManager(context: Context) {
     fun unregisterOnChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
         sp.unregisterOnSharedPreferenceChangeListener(listener)
     }
+
+    /** 设置页写入个人词条后通知输入法服务清空词频缓存。 */
+    fun bumpUserDictRevision() {
+        val next = sp.getLong("user_dict_revision", 0L) + 1L
+        sp.edit().putLong("user_dict_revision", next).apply()
+    }
 }

@@ -132,6 +132,38 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         t9UserIndex = null
     }
 
+    /** 添加或更新一条个人拼音词条；连续全拼作为查询 key，写入应用私有 SQLite，覆盖安装不丢。 */
+    fun addPinyinEntry(word: String, pinyin: String, weight: Int): Boolean {
+        val w = word.trim()
+        val code = pinyin.trim().lowercase(Locale.ROOT).replace("'", "").replace(" ", "")
+        if (w.isEmpty() || code.isEmpty()) return false
+        val bonus = weight.coerceIn(0, MAX_USER_BONUS)
+        val db = writableDatabase
+        val rev = nextLocalSeq(db)
+        val cv = ContentValues().apply {
+            put("source", "pinyin")
+            put("code", code)
+            put("word", w)
+            put("bonus", bonus)
+            put("last_used_ms", System.currentTimeMillis())
+            put("pinned", 0)
+            put("rev", rev)
+            put("deleted", 0)
+        }
+        val ok = db.insertWithOnConflict("user_freq", null, cv, SQLiteDatabase.CONFLICT_REPLACE) >= 0
+        if (ok) trimCache()
+        return ok
+    }
+
+    fun countPinyinEntries(): Int {
+        var count = 0
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM user_freq WHERE source='pinyin' AND deleted=0",
+            null,
+        ).use { c -> if (c.moveToFirst()) count = c.getInt(0) }
+        return count
+    }
+
     @Synchronized
     private fun ensureT9UserIndex(): Map<String, List<T9FreqItem>> {
         t9UserIndex?.let { return it }

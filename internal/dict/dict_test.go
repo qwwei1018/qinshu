@@ -354,3 +354,39 @@ func TestTopKMultiCandidateAndBigramAssociation(t *testing.T) {
 		t.Fatalf("expected peer dict after MergeDelta to rank '盘中监控' #1, got %+v", cSynced)
 	}
 }
+
+func TestUserPinyinEntryAddUpdateRemove(t *testing.T) {
+	d, dir := setupTestDict(t)
+
+	if err := d.AddPinyinEntry("测试词", "ce shi ci", 3000); err != nil {
+		t.Fatalf("AddPinyinEntry: %v", err)
+	}
+	entries := d.UserPinyinEntries()
+	if len(entries) != 1 || entries[0].Word != "测试词" || entries[0].Pinyin != "ceshici" || entries[0].Weight != 3000 {
+		t.Fatalf("unexpected entries after add: %+v", entries)
+	}
+	cands := d.QueryPinyin("ceshici", true, nil, false, 5)
+	if len(cands) == 0 || cands[0].Text != "测试词" {
+		t.Fatalf("added word not queryable: %+v", cands)
+	}
+
+	if err := d.AddPinyinEntry("测试词", "CESHI'CI", 5000); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	entries = d.UserPinyinEntries()
+	if len(entries) != 1 || entries[0].Weight != 5000 || entries[0].Pinyin != "ceshici" {
+		t.Fatalf("unexpected entries after update: %+v", entries)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dir, "pinyin_extra.txt"))
+	if err != nil || !strings.Contains(string(raw), "测试词\tceshici\t5000") {
+		t.Fatalf("user dict file not persisted: %q, err=%v", raw, err)
+	}
+
+	if err := d.RemovePinyinEntry("测试词", "ceshici"); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if got := d.UserPinyinEntries(); len(got) != 0 {
+		t.Fatalf("expected no entries after remove, got %+v", got)
+	}
+}

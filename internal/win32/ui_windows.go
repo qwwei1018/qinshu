@@ -85,6 +85,7 @@ const (
 	cmdEditPhrases   = 1042
 	cmdShowLanPin    = 1043
 	cmdCheckUpdate   = 1044
+	cmdEditUserDict  = 1045
 	cmdExitApp       = 1099
 	cmdFuzzyRuleBase = 2000
 )
@@ -823,6 +824,7 @@ func (a *App) showContextMenu(hwnd uintptr) {
 	appendMenuItem(menu, checkedFlag(cfg.Theme == "dark_slate"), cmdThemeDark, "主题：深邃暗")
 	appendMenuItem(menu, MF_SEPARATOR, 0, "")
 	appendMenuItem(menu, MF_STRING, cmdEditPhrases, "编辑自定义短语 (phrases.txt)")
+	appendMenuItem(menu, MF_STRING, cmdEditUserDict, "编辑个人常用词库（词语+拼音）")
 	appendMenuItem(menu, MF_STRING, cmdOpenDataDir, "打开个人词库目录")
 	appendMenuItem(menu, MF_STRING, cmdReloadDict, "重新加载词库与短语")
 	appendMenuItem(menu, MF_STRING, cmdShowLanPin, fmt.Sprintf("查看局域网同步配对码 (%s)", cfg.LanSyncPin))
@@ -903,6 +905,9 @@ func (a *App) handleMenuCommand(cmd int) {
 		config.SaveAsync(cfg, a.baseDir)
 	case cmd == cmdEditPhrases:
 		OpenFolderInExplorer(a.eng.Dict.PhrasesPath())
+		return
+	case cmd == cmdEditUserDict:
+		a.openDictEditor()
 		return
 	case cmd == cmdOpenDataDir:
 		OpenFolderInExplorer(config.UserDataDir(a.baseDir))

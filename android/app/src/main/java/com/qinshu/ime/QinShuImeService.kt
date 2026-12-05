@@ -70,6 +70,10 @@ class QinShuImeService : InputMethodService() {
             engine.fuzzyRules = prefs.getFuzzyRules()
             if (engine.hasBuffer()) updateCandidatesFromEngine()
         }
+        if (key == "user_dict_revision") {
+            userStore.trimCache()
+            if (engine.hasBuffer()) updateCandidatesFromEngine()
+        }
     }
 
     override fun onCreate() {

@@ -260,6 +260,47 @@ class SettingsActivity : Activity() {
             }
         })
 
+        // 8. 个人常用词库：直接输入词语+拼音，写入应用私有 SQLite，覆盖升级不丢
+        root.addView(sectionTitle("个人常用词库（升级不丢）", d))
+        val userWordInput = EditText(this).apply { hint = "词语，例如：锶 / 盘中监控" }
+        val userPinyinInput = EditText(this).apply { hint = "拼音，例如：si / panzhongjiankong" }
+        val userWeightInput = EditText(this).apply {
+            hint = "权重（选填，默认 3000）"
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        val userDictStatus = TextView(this).apply {
+            text = "已添加 ${userStore.countPinyinEntries()} 条个人词条"
+            textSize = 12.5f
+            setPadding(0, (2 * d).toInt(), 0, (6 * d).toInt())
+        }
+        root.addView(userWordInput)
+        root.addView(userPinyinInput)
+        root.addView(userWeightInput)
+        root.addView(userDictStatus)
+        root.addView(Button(this).apply {
+            text = "添加 / 更新个人词条"
+            setOnClickListener {
+                val word = userWordInput.text.toString().trim()
+                val pinyin = userPinyinInput.text.toString().trim()
+                val weight = userWeightInput.text.toString().trim().toIntOrNull() ?: 3000
+                if (word.isEmpty() || pinyin.isEmpty()) {
+                    Toast.makeText(this@SettingsActivity, "请填写词语和拼音", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                if (userStore.addPinyinEntry(word, pinyin, weight)) {
+                    prefs.bumpUserDictRevision()
+                    userStore.trimCache()
+                    userDictStatus.text = "已添加 ${userStore.countPinyinEntries()} 条个人词条"
+                    userWordInput.text.clear()
+                    userPinyinInput.text.clear()
+                    userWeightInput.text.clear()
+                    Toast.makeText(this@SettingsActivity, "已添加，输入 $pinyin 即可选用", Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(this@SettingsActivity, "添加失败", Toast.LENGTH_SHORT).show()
+                }
+            }
+        })
+
         val scroll = ScrollView(this).apply {
             clipToPadding = false
             addView(root)
