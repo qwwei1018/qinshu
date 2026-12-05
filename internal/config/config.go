@@ -14,7 +14,7 @@ import (
 
 const (
 	AppName    = "Qin书"
-	AppVersion = "2.0.13"
+	AppVersion = "2.0.14"
 
 	ModeMixed  = "mixed"  // 五笔拼音混输（参考万能五笔）
 	ModeWubi   = "wubi"   // 纯五笔86
@@ -126,7 +126,7 @@ func DefaultFuzzyRules() map[string]bool {
 		"c_ch":     true,
 		"s_sh":     true,
 		"l_n":      true,
-		"f_h":      false,
+		"f_h":      true,
 		"r_l":      false,
 		"k_g":      false,
 		"an_ang":   true,
@@ -171,13 +171,18 @@ func (c *Config) Clone() *Config {
 	return &cp
 }
 
-// ApplySouthPreset 一键套用南方常用模糊音预设。
-func (c *Config) ApplySouthPreset() {
-	southOn := map[string]bool{
+// SouthFuzzyKeys 返回南方常用模糊音预设的 8 组规则。
+func SouthFuzzyKeys() map[string]bool {
+	return map[string]bool{
 		"z_zh": true, "c_ch": true, "s_sh": true,
 		"l_n": true, "f_h": true,
 		"an_ang": true, "en_eng": true, "in_ing": true,
 	}
+}
+
+// ApplySouthPreset 一键套用南方常用模糊音预设。
+func (c *Config) ApplySouthPreset() {
+	southOn := SouthFuzzyKeys()
 	if c.FuzzyRules == nil {
 		c.FuzzyRules = DefaultFuzzyRules()
 	}
@@ -196,6 +201,44 @@ func (c *Config) SetAllFuzzy(enabled bool) {
 		c.FuzzyRules[k] = enabled
 	}
 	c.FuzzyEnabled = enabled
+}
+
+// FuzzyPreset 返回当前模糊音预设：south / all / off。
+func (c *Config) FuzzyPreset() string {
+	if !c.FuzzyEnabled {
+		return "off"
+	}
+	allOn := true
+	for _, v := range c.FuzzyRules {
+		if !v {
+			allOn = false
+			break
+		}
+	}
+	if allOn {
+		return "all"
+	}
+	return "south"
+}
+
+// NormalizeFuzzyPreset 把旧的逐项自定义配置收敛到三种预设之一，缺省为南方常用 8 组。
+func (c *Config) NormalizeFuzzyPreset() {
+	if !c.FuzzyEnabled {
+		c.SetAllFuzzy(false)
+		return
+	}
+	allOn := true
+	for _, v := range c.FuzzyRules {
+		if !v {
+			allOn = false
+			break
+		}
+	}
+	if allOn {
+		c.SetAllFuzzy(true)
+		return
+	}
+	c.ApplySouthPreset()
 }
 
 // CurrentTheme 返回当前生效的主题配色。
@@ -348,6 +391,7 @@ func Load(baseDir string) *Config {
 			}
 		}
 	}
+	cfg.NormalizeFuzzyPreset()
 	if cfg.InputMode != ModeMixed && cfg.InputMode != ModeWubi && cfg.InputMode != ModePinyin {
 		cfg.InputMode = ModeMixed
 	}

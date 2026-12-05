@@ -13,8 +13,8 @@ android {
         applicationId = "com.qinshu.ime"
         minSdk = 24
         targetSdk = 34
-        versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 20)
-        versionName = System.getenv("APP_VERSION") ?: "1.1.19"
+        versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 21)
+        versionName = System.getenv("APP_VERSION") ?: "1.1.20"
     }
 
     // 关键低内存配置：禁止压缩 qdict，确保 Android 直接零解压 FileChannel.map(READ_ONLY)

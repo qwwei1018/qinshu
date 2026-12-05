@@ -64,49 +64,29 @@ const (
 	TPM_BOTTOMALIGN = 0x0020
 	TPM_RETURNCMD   = 0x0100
 
-	cmdModeMixed     = 1001
-	cmdModeWubi      = 1002
-	cmdModePinyin    = 1003
-	cmdFuzzyMaster   = 1010
-	cmdFuzzySouth    = 1011
-	cmdFuzzyAllOn    = 1012
-	cmdFuzzyAllOff   = 1013
-	cmdAuto4         = 1020
-	cmdPush5         = 1021
-	cmdReverseHint   = 1022
-	cmdHorizToggle   = 1023
-	cmdAutoLearn     = 1024
-	cmdCtrlSpace     = 1025
-	cmdThemeLight    = 1030
-	cmdThemeBlue     = 1031
-	cmdThemeDark     = 1032
-	cmdReloadDict    = 1040
-	cmdOpenDataDir   = 1041
-	cmdEditPhrases   = 1042
-	cmdShowLanPin    = 1043
-	cmdCheckUpdate   = 1044
-	cmdEditUserDict  = 1045
-	cmdExitApp       = 1099
-	cmdFuzzyRuleBase = 2000
+	cmdModeMixed    = 1001
+	cmdModeWubi     = 1002
+	cmdModePinyin   = 1003
+	cmdFuzzySouth   = 1011
+	cmdFuzzyAllOn   = 1012
+	cmdFuzzyAllOff  = 1013
+	cmdAuto4        = 1020
+	cmdPush5        = 1021
+	cmdReverseHint  = 1022
+	cmdHorizToggle  = 1023
+	cmdAutoLearn    = 1024
+	cmdCtrlSpace    = 1025
+	cmdThemeLight   = 1030
+	cmdThemeBlue    = 1031
+	cmdThemeDark    = 1032
+	cmdReloadDict   = 1040
+	cmdOpenDataDir  = 1041
+	cmdEditPhrases  = 1042
+	cmdShowLanPin   = 1043
+	cmdCheckUpdate  = 1044
+	cmdEditUserDict = 1045
+	cmdExitApp      = 1099
 )
-
-var fuzzyMenuItems = []struct {
-	key   string
-	label string
-}{
-	{"z_zh", "模糊音：z ↔ zh"},
-	{"c_ch", "模糊音：c ↔ ch"},
-	{"s_sh", "模糊音：s ↔ sh"},
-	{"l_n", "模糊音：l ↔ n"},
-	{"f_h", "模糊音：f ↔ h"},
-	{"r_l", "模糊音：r ↔ l"},
-	{"k_g", "模糊音：k ↔ g"},
-	{"an_ang", "模糊音：an ↔ ang"},
-	{"en_eng", "模糊音：en ↔ eng"},
-	{"in_ing", "模糊音：in ↔ ing"},
-	{"ian_iang", "模糊音：ian ↔ iang"},
-	{"uan_uang", "模糊音：uan ↔ uang"},
-}
 
 type wndClassExW struct {
 	CbSize        uint32
@@ -804,13 +784,9 @@ func (a *App) showContextMenu(hwnd uintptr) {
 	appendMenuItem(menu, checkedFlag(cfg.InputMode == config.ModeWubi), cmdModeWubi, "纯五笔86模式")
 	appendMenuItem(menu, checkedFlag(cfg.InputMode == config.ModePinyin), cmdModePinyin, "纯拼音模式")
 	appendMenuItem(menu, MF_SEPARATOR, 0, "")
-	appendMenuItem(menu, checkedFlag(cfg.FuzzyEnabled), cmdFuzzyMaster, "启用拼音模糊音总开关 (Ctrl+Shift+F)")
-	appendMenuItem(menu, MF_STRING, cmdFuzzySouth, "一键套用：南方常用模糊音预设")
-	appendMenuItem(menu, MF_STRING, cmdFuzzyAllOn, "一键开启全部 12 组模糊音")
-	appendMenuItem(menu, MF_STRING, cmdFuzzyAllOff, "一键关闭全部模糊音")
-	for i, item := range fuzzyMenuItems {
-		appendMenuItem(menu, checkedFlag(cfg.FuzzyRules[item.key]), uintptr(cmdFuzzyRuleBase+i), item.label)
-	}
+	appendMenuItem(menu, checkedFlag(cfg.FuzzyPreset() == "south"), cmdFuzzySouth, "模糊音：南方常用 8 组（默认）")
+	appendMenuItem(menu, checkedFlag(cfg.FuzzyPreset() == "all"), cmdFuzzyAllOn, "模糊音：全部 12 组")
+	appendMenuItem(menu, checkedFlag(cfg.FuzzyPreset() == "off"), cmdFuzzyAllOff, "模糊音：关闭")
 	appendMenuItem(menu, MF_SEPARATOR, 0, "")
 	appendMenuItem(menu, checkedFlag(cfg.AutoCommit4thCode), cmdAuto4, "五笔四码唯一自动上屏")
 	appendMenuItem(menu, checkedFlag(cfg.PushCommit5thCode), cmdPush5, "五笔五码顶字上屏")
@@ -856,8 +832,6 @@ func (a *App) handleMenuCommand(cmd int) {
 		a.eng.SetInputMode(config.ModeWubi)
 	case cmd == cmdModePinyin:
 		a.eng.SetInputMode(config.ModePinyin)
-	case cmd == cmdFuzzyMaster:
-		a.eng.ToggleFuzzy()
 	case cmd == cmdFuzzySouth:
 		cfg.ApplySouthPreset()
 		config.SaveAsync(cfg, a.baseDir)
@@ -868,12 +842,6 @@ func (a *App) handleMenuCommand(cmd int) {
 		a.eng.RefreshCandidates()
 	case cmd == cmdFuzzyAllOff:
 		cfg.SetAllFuzzy(false)
-		config.SaveAsync(cfg, a.baseDir)
-		a.eng.RefreshCandidates()
-	case cmd >= cmdFuzzyRuleBase && cmd < cmdFuzzyRuleBase+len(fuzzyMenuItems):
-		key := fuzzyMenuItems[cmd-cmdFuzzyRuleBase].key
-		cfg.FuzzyRules[key] = !cfg.FuzzyRules[key]
-		cfg.FuzzyEnabled = true
 		config.SaveAsync(cfg, a.baseDir)
 		a.eng.RefreshCandidates()
 	case cmd == cmdAuto4:

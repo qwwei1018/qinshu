@@ -1,8 +1,8 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.13"
+  #define MyAppVersion "2.0.14"
 #endif
 #ifndef MyAppTag
-  #define MyAppTag "v2.0.13"
+  #define MyAppTag "v2.0.14"
 #endif
 #ifndef DistDir
   #define DistDir "..\dist\Qin书"

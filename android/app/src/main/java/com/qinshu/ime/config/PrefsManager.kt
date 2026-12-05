@@ -7,6 +7,8 @@ import com.qinshu.ime.engine.LayoutMode
 
 enum class OneHandedMode { OFF, LEFT, RIGHT }
 
+enum class FuzzyPreset { SOUTH, ALL, OFF }
+
 enum class QinTheme(
     val id: String,
     val displayName: String,
@@ -202,6 +204,34 @@ class PrefsManager(context: Context) {
 
     fun setFuzzyRule(rule: String, enabled: Boolean) {
         sp.edit().putBoolean("fuzzy_$rule", enabled).apply()
+    }
+
+    fun currentFuzzyPreset(): FuzzyPreset {
+        if (!fuzzyEnabled) return FuzzyPreset.OFF
+        val rules = getFuzzyRules()
+        if (rules.values.all { it }) return FuzzyPreset.ALL
+        return FuzzyPreset.SOUTH
+    }
+
+    fun applyFuzzyPreset(preset: FuzzyPreset) {
+        val allKeys = FuzzyPinyin.defaultFuzzyRules().keys
+        val south = FuzzyPinyin.southPresetKeys()
+        val edit = sp.edit()
+        when (preset) {
+            FuzzyPreset.SOUTH -> {
+                edit.putBoolean("fuzzy_enabled", true)
+                allKeys.forEach { edit.putBoolean("fuzzy_$it", it in south) }
+            }
+            FuzzyPreset.ALL -> {
+                edit.putBoolean("fuzzy_enabled", true)
+                allKeys.forEach { edit.putBoolean("fuzzy_$it", true) }
+            }
+            FuzzyPreset.OFF -> {
+                edit.putBoolean("fuzzy_enabled", false)
+                allKeys.forEach { edit.putBoolean("fuzzy_$it", false) }
+            }
+        }
+        edit.apply()
     }
 
     /** 注册/注销设置项变更监听（输入法服务据此实现模糊音等开关的热更新）。 */

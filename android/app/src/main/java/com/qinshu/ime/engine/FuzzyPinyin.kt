@@ -127,9 +127,14 @@ object FuzzyPinyin {
         'n' to "bhjm", 'm' to "njk",
     )
 
+    /** 南方常用模糊音预设：默认开启的 8 组。 */
+    fun southPresetKeys(): Set<String> = setOf(
+        "z_zh", "c_ch", "s_sh", "l_n", "f_h", "an_ang", "en_eng", "in_ing",
+    )
+
     fun defaultFuzzyRules(): Map<String, Boolean> = mapOf(
         "z_zh" to true, "c_ch" to true, "s_sh" to true, "l_n" to true,
-        "f_h" to false, "r_l" to false, "k_g" to false,
+        "f_h" to true, "r_l" to false, "k_g" to false,
         "an_ang" to true, "en_eng" to true, "in_ing" to true,
         "ian_iang" to false, "uan_uang" to false,
     )
