@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"qinshu/internal/config"
 	"qinshu/internal/dict"
 )
 
@@ -32,7 +33,7 @@ const (
 	bstChecked     = 1
 	lbAddString    = 0x0180
 	lbDeleteString = 0x0182
-	lbResetContent = 0x0185
+	lbResetContent = 0x0184
 	lbGetCurSel    = 0x0188
 
 	dictEditAdd      = 1001
@@ -165,6 +166,17 @@ func (s *dictEditorState) deleteSelected() error {
 	return s.app.eng.Dict.RemovePinyinEntry(e.Word, e.Pinyin)
 }
 
+// dictModeMismatchHint 在当前输入模式用不上刚添加的词条类型时，返回切换输入模式的提示，否则返回空串。
+func dictModeMismatchHint(wubi bool, inputMode string) string {
+	if wubi && inputMode == config.ModePinyin {
+		return "\n\n注意：当前为纯拼音模式，五笔词条需切换到「五拼混输」或「纯五笔86模式」后输入才会出现。"
+	}
+	if !wubi && inputMode == config.ModeWubi {
+		return "\n\n注意：当前为纯五笔86模式，拼音词条需切换到「五拼混输」或「纯拼音模式」后输入才会出现。"
+	}
+	return ""
+}
+
 func dictEditorWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case wmCommand:
@@ -191,6 +203,7 @@ func dictEditorWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr
 				if s.wubi {
 					done = "已添加，输入该五笔编码即可选用"
 				}
+				done += dictModeMismatchHint(s.wubi, s.app.eng.Config.InputMode)
 				ShowMessageBox(hwnd, "Qin书", done, MB_OK|MB_ICONINFORMATION|MB_TOPMOST)
 			}
 			return 0
