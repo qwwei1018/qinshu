@@ -933,9 +933,9 @@ func (d *Dictionary) BoostWord(source, code, word string) {
 	d.BoostWordBy(source, code, word, defaultBoostDelta)
 }
 
-// BoostSelection 根据候选所在位置智能提升词频权重：
+// SelectionBoostDelta 返回选用第 absIndex 位（0-based）候选时应调整的词频分值：
 // 首页首位轻微巩固 (+600)，首页非首位快速提前 (+1500)，第 2 页及以上强力提前 (+2500)。
-func (d *Dictionary) BoostSelection(source, code, word string, absIndex, pageSize int) {
+func SelectionBoostDelta(absIndex, pageSize int) int {
 	if pageSize <= 0 {
 		pageSize = 5
 	}
@@ -945,12 +945,19 @@ func (d *Dictionary) BoostSelection(source, code, word string, absIndex, pageSiz
 	} else if absIndex > 0 {
 		delta = 1500
 	}
-	d.BoostWordBy(source, code, word, delta)
+	return delta
 }
 
-// BoostWordBy 按指定增量提升词频权重（带上限防止旧词锁定无法反超），并异步防抖落盘。
+// BoostSelection 根据候选所在位置智能提升词频权重。
+func (d *Dictionary) BoostSelection(source, code, word string, absIndex, pageSize int) {
+	d.BoostWordBy(source, code, word, SelectionBoostDelta(absIndex, pageSize))
+}
+
+// BoostWordBy 按指定增量调整词频权重，并异步防抖落盘：
+// 正数提升（上限 maxUserFreqBonus，防止旧词锁定无法反超）；
+// 负数回退用户跳过的候选此前累计的加分（最低降到 0）。
 func (d *Dictionary) BoostWordBy(source, code, word string, delta int) {
-	if delta <= 0 {
+	if delta == 0 {
 		delta = defaultBoostDelta
 	}
 	d.mu.Lock()
@@ -966,9 +973,16 @@ func (d *Dictionary) BoostWordBy(source, code, word string, delta int) {
 	if sec[ck] == nil {
 		sec[ck] = make(map[string]int)
 	}
-	next := sec[ck][word] + delta
+	prev := sec[ck][word]
+	next := prev + delta
 	if next > maxUserFreqBonus {
 		next = maxUserFreqBonus
+	}
+	if next < 0 {
+		next = 0
+	}
+	if next == prev {
+		return
 	}
 	sec[ck][word] = next
 	d.appendSyncOpLocked(DeltaOp{

@@ -459,6 +459,46 @@ func TestSmartCandidatePromotionAndFPBehavior(t *testing.T) {
 	}
 }
 
+// 回归：符号面板与「直」的词频加分都已接近上限时，选用「直」仍须能反超到首位。
+func TestSkippedCandidateIsDemotedWhenBothNearFreqCap(t *testing.T) {
+	eng, _ := setupTestEngine(t)
+	eng.SetInputMode(config.ModeWubi)
+	const maxBonus = 15000
+	d := eng.Dict
+	d.BoostWordBy("command", "fh", "「」", maxBonus)
+	d.BoostWordBy("wubi", "fh", "直", maxBonus-500)
+
+	typeSeq(eng, "fh")
+	vs := eng.GetViewState()
+	if len(vs.PageCandidates) < 2 || vs.PageCandidates[0].Text != "「」" || vs.PageCandidates[1].Text != "直" {
+		t.Fatalf("expected 「」 #1 and 直 #2 near freq cap, got %+v", vs.PageCandidates)
+	}
+
+	if text, ok := eng.SelectCandidate(1); !ok || text != "直" {
+		t.Fatalf("expected to select 直 at #2, got %q ok=%v", text, ok)
+	}
+	if got := d.GetUserBonus("command", "fh", "「」"); got != maxBonus-1500 {
+		t.Fatalf("expected skipped 「」 bonus to be demoted by 1500, got %d", got)
+	}
+	if got := d.GetUserBonus("wubi", "fh", "直"); got != maxBonus {
+		t.Fatalf("expected 直 bonus capped at %d, got %d", maxBonus, got)
+	}
+
+	typeSeq(eng, "fh")
+	vs = eng.GetViewState()
+	if len(vs.PageCandidates) == 0 || vs.PageCandidates[0].Text != "直" {
+		t.Fatalf("expected 直 to overtake 「」 after selection, got %+v", vs.PageCandidates)
+	}
+
+	// 选用首位候选时不回退其他候选
+	if text, ok := eng.SelectCandidate(0); !ok || text != "直" {
+		t.Fatalf("expected to select 直 at #1, got %q ok=%v", text, ok)
+	}
+	if got := d.GetUserBonus("command", "fh", "「」"); got != maxBonus-1500 {
+		t.Fatalf("expected 「」 bonus unchanged when selecting #1, got %d", got)
+	}
+}
+
 func TestSequentialAndPredictedCommitLearnsBigram(t *testing.T) {
 	// 场景 1：连续独立上屏「盘中」+「监控」，应学成词对搭配，下次输半途直接置顶「盘中监控」
 	eng1, _ := setupTestEngine(t)

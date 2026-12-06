@@ -311,8 +311,11 @@ func (e *Engine) selectCandidateLocked(indexInPage int) (string, bool) {
 	} else {
 		if cand.Composed && e.Config.AutoLearnPhrases {
 			e.Dict.AddUserWord("pinyin", cand.Code, cand.Text, 2200)
-		} else if e.Config.DynamicFrequency && (cand.Source == "wubi" || cand.Source == "pinyin" || cand.Source == "english" || cand.Source == "phrase" || cand.Source == "command") {
+		} else if e.Config.DynamicFrequency && isFreqTrackedSource(cand.Source) {
 			e.Dict.BoostSelection(cand.Source, cand.Code, cand.Text, absIdx, e.Config.PageSize)
+			if absIdx > 0 {
+				e.demoteSkippedLocked(absIdx)
+			}
 		}
 		if (cand.Source == "pinyin" || cand.Source == "wubi") && dict.IsValidBigramWord(cand.Text) {
 			if e.lastZhWord != "" && time.Since(e.lastZhTime) <= 15*time.Second {
@@ -331,6 +334,29 @@ func (e *Engine) selectCandidateLocked(indexInPage int) (string, bool) {
 	}
 	e.clearLocked()
 	return text, true
+}
+
+// isFreqTrackedSource 判断候选来源是否参与用户词频动态调频。
+func isFreqTrackedSource(source string) bool {
+	switch source {
+	case "wubi", "pinyin", "english", "phrase", "command":
+		return true
+	}
+	return false
+}
+
+// demoteSkippedLocked 在用户跳过排在前面（第 0~absIdx-1 位）的候选、选用靠后项时，
+// 按相同的调整幅度回退这些被跳过项此前累计的词频加分（最低减到 0）。
+// 词频加分有上限，如果只加不减，两项都触顶后会退回按基础权重排序，
+// 靠后项无论选用多少次都无法反超（例如 fh 的「直」始终被内置符号面板压在第 2 位）。
+func (e *Engine) demoteSkippedLocked(absIdx int) {
+	delta := dict.SelectionBoostDelta(absIdx, e.Config.PageSize)
+	for i := 0; i < absIdx && i < len(e.candidates); i++ {
+		prev := e.candidates[i]
+		if isFreqTrackedSource(prev.Source) {
+			e.Dict.BoostWordBy(prev.Source, prev.Code, prev.Text, -delta)
+		}
+	}
 }
 
 func queryQuickCommands(code string) []dict.Candidate {

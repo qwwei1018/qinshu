@@ -486,3 +486,30 @@ func TestUserWubiEntryMergesExistingExtraFile(t *testing.T) {
 		t.Fatalf("added wubi word not queryable: %+v", cands)
 	}
 }
+
+func TestBoostWordByDemotionAndClamp(t *testing.T) {
+	d, _ := setupTestDict(t)
+
+	if SelectionBoostDelta(0, 5) != 600 || SelectionBoostDelta(1, 5) != 1500 ||
+		SelectionBoostDelta(5, 5) != 2500 || SelectionBoostDelta(3, 0) != 1500 {
+		t.Fatalf("unexpected selection boost deltas: %d %d %d %d",
+			SelectionBoostDelta(0, 5), SelectionBoostDelta(1, 5), SelectionBoostDelta(5, 5), SelectionBoostDelta(3, 0))
+	}
+
+	d.BoostWordBy("command", "fh", "「」", 20000)
+	if got := d.GetUserBonus("command", "fh", "「」"); got != maxUserFreqBonus {
+		t.Fatalf("expected boost capped at %d, got %d", maxUserFreqBonus, got)
+	}
+	d.BoostWordBy("command", "fh", "「」", -1500)
+	if got := d.GetUserBonus("command", "fh", "「」"); got != maxUserFreqBonus-1500 {
+		t.Fatalf("expected demotion by 1500, got %d", got)
+	}
+	d.BoostWordBy("command", "fh", "「」", -999999)
+	if got := d.GetUserBonus("command", "fh", "「」"); got != 0 {
+		t.Fatalf("expected bonus floored at 0, got %d", got)
+	}
+	d.BoostWordBy("command", "fh", "「」", 0)
+	if got := d.GetUserBonus("command", "fh", "「」"); got != defaultBoostDelta {
+		t.Fatalf("expected zero delta to fall back to default boost, got %d", got)
+	}
+}
