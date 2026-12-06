@@ -3,6 +3,7 @@
 package win32
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -19,19 +20,26 @@ const (
 	wsBorder           = 0x00800000
 	wsVScroll          = 0x00200000
 	wsTabStop          = 0x00000100
+	wsGroup            = 0x00020000
 	esAutoHScroll      = 0x00000080
 	bsDefPushButton    = 0x00000001
+	bsAutoRadioButton  = 0x00000009
 	lbsNotify          = 0x00000002
 
 	wmCommand      = 0x0111
+	bmSetCheck     = 0x00F1
+	bstUnchecked   = 0
+	bstChecked     = 1
 	lbAddString    = 0x0180
 	lbDeleteString = 0x0182
 	lbResetContent = 0x0185
 	lbGetCurSel    = 0x0188
 
-	dictEditAdd    = 1001
-	dictEditDelete = 1002
-	dictEditClose  = 1003
+	dictEditAdd      = 1001
+	dictEditDelete   = 1002
+	dictEditClose    = 1003
+	dictEditModePiny = 1004
+	dictEditModeWubi = 1005
 )
 
 var (
@@ -40,18 +48,31 @@ var (
 	procGetWindowTextLengthW = modUser32.NewProc("GetWindowTextLengthW")
 	procSetWindowTextW       = modUser32.NewProc("SetWindowTextW")
 
+	errDictNoSelection = errors.New("请先在列表中选择一条词条")
+
 	dictEditorOnce       sync.Once
 	dictEditorClass      *uint16
 	activeDictEditor     *dictEditorState
 	dictEditorWndProcPtr = syscall.NewCallback(dictEditorWndProc)
 )
 
+// dictEditorState 个人常用词库编辑窗口状态；wubi=false 编辑个人拼音词库，wubi=true 编辑个人五笔词库。
 type dictEditorState struct {
-	app            *App
-	hwnd           uintptr
-	hWord, hPinyin uintptr
-	hWeight, hList uintptr
-	entries        []dict.UserPinyinEntry
+	app  *App
+	hwnd uintptr
+	wubi bool
+
+	hCodeLabel uintptr
+	hWord      uintptr
+	hCode      uintptr
+	hWeight    uintptr
+	hList      uintptr
+
+	hRadioPinyin uintptr
+	hRadioWubi   uintptr
+
+	pinyinEntries []dict.UserPinyinEntry
+	wubiEntries   []dict.UserWubiEntry
 }
 
 func dictWindowText(hwnd uintptr) string {
@@ -61,14 +82,87 @@ func dictWindowText(hwnd uintptr) string {
 	return syscall.UTF16ToString(buf)
 }
 
+func dictSetWindowText(hwnd uintptr, text string) {
+	t, _ := syscall.UTF16PtrFromString(text)
+	_, _, _ = procSetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(t)))
+}
+
 func (s *dictEditorState) reloadList() {
-	s.entries = s.app.eng.Dict.UserPinyinEntries()
+	s.pinyinEntries, s.wubiEntries = nil, nil
+	labels := make([]string, 0)
+	if s.wubi {
+		s.wubiEntries = s.app.eng.Dict.UserWubiEntries()
+		for _, e := range s.wubiEntries {
+			labels = append(labels, fmt.Sprintf("%s    %s    %d", e.Word, e.Code, e.Weight))
+		}
+	} else {
+		s.pinyinEntries = s.app.eng.Dict.UserPinyinEntries()
+		for _, e := range s.pinyinEntries {
+			labels = append(labels, fmt.Sprintf("%s    %s    %d", e.Word, e.Pinyin, e.Weight))
+		}
+	}
 	_, _, _ = procSendMessageW.Call(s.hList, lbResetContent, 0, 0)
-	for _, e := range s.entries {
-		label := fmt.Sprintf("%s    %s    %d", e.Word, e.Pinyin, e.Weight)
+	for _, label := range labels {
 		u, _ := syscall.UTF16PtrFromString(label)
 		_, _, _ = procSendMessageW.Call(s.hList, lbAddString, 0, uintptr(unsafe.Pointer(u)))
 	}
+}
+
+// applyMode 按当前词库类型刷新界面文案、默认权重与词条列表。
+func (s *dictEditorState) applyMode() {
+	codeLabel, defaultWeight := "拼音（连续全拼）：", "3000"
+	checkPinyin, checkWubi := bstChecked, bstUnchecked
+	if s.wubi {
+		codeLabel, defaultWeight = "五笔编码（86版 a~y）：", strconv.Itoa(dict.DefaultUserWubiWeight)
+		checkPinyin, checkWubi = bstUnchecked, bstChecked
+	}
+	dictSetWindowText(s.hCodeLabel, codeLabel)
+	_, _, _ = procSendMessageW.Call(s.hRadioPinyin, bmSetCheck, uintptr(checkPinyin), 0)
+	_, _, _ = procSendMessageW.Call(s.hRadioWubi, bmSetCheck, uintptr(checkWubi), 0)
+	dictSetWindowText(s.hWord, "")
+	dictSetWindowText(s.hCode, "")
+	dictSetWindowText(s.hWeight, defaultWeight)
+	s.reloadList()
+}
+
+// setMode 切换编辑中的个人词库类型。
+func (s *dictEditorState) setMode(wubi bool) {
+	if s.wubi == wubi {
+		return
+	}
+	s.wubi = wubi
+	s.applyMode()
+}
+
+// addCurrent 读取输入框内容，添加或更新当前词库的一条词条。
+func (s *dictEditorState) addCurrent() error {
+	word := dictWindowText(s.hWord)
+	code := dictWindowText(s.hCode)
+	weight, _ := strconv.Atoi(strings.TrimSpace(dictWindowText(s.hWeight)))
+	if s.wubi {
+		return s.app.eng.Dict.AddWubiEntry(word, code, weight)
+	}
+	return s.app.eng.Dict.AddPinyinEntry(word, code, weight)
+}
+
+// deleteSelected 删除列表中当前选中的词条；未选中时返回 errDictNoSelection。
+func (s *dictEditorState) deleteSelected() error {
+	idx, _, _ := procSendMessageW.Call(s.hList, lbGetCurSel, 0, 0)
+	if int(idx) < 0 {
+		return errDictNoSelection
+	}
+	if s.wubi {
+		if int(idx) >= len(s.wubiEntries) {
+			return errDictNoSelection
+		}
+		e := s.wubiEntries[int(idx)]
+		return s.app.eng.Dict.RemoveWubiEntry(e.Word, e.Code)
+	}
+	if int(idx) >= len(s.pinyinEntries) {
+		return errDictNoSelection
+	}
+	e := s.pinyinEntries[int(idx)]
+	return s.app.eng.Dict.RemovePinyinEntry(e.Word, e.Pinyin)
 }
 
 func dictEditorWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
@@ -79,28 +173,32 @@ func dictEditorWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr
 			break
 		}
 		switch int(wParam & 0xffff) {
+		case dictEditModePiny:
+			s.setMode(false)
+			return 0
+		case dictEditModeWubi:
+			s.setMode(true)
+			return 0
 		case dictEditAdd:
-			word := dictWindowText(s.hWord)
-			pinyin := dictWindowText(s.hPinyin)
-			weight, _ := strconv.Atoi(strings.TrimSpace(dictWindowText(s.hWeight)))
-			if err := s.app.eng.Dict.AddPinyinEntry(word, pinyin, weight); err != nil {
+			if err := s.addCurrent(); err != nil {
 				ShowMessageBox(hwnd, "Qin书", err.Error(), MB_OK|MB_ICONERROR|MB_TOPMOST)
 			} else {
 				_, _, _ = procSetWindowTextW.Call(s.hWord, uintptr(0))
-				_, _, _ = procSetWindowTextW.Call(s.hPinyin, uintptr(0))
+				_, _, _ = procSetWindowTextW.Call(s.hCode, uintptr(0))
 				_, _, _ = procSetWindowTextW.Call(s.hWeight, uintptr(0))
 				s.reloadList()
-				ShowMessageBox(hwnd, "Qin书", "已添加，输入拼音即可选用", MB_OK|MB_ICONINFORMATION|MB_TOPMOST)
+				done := "已添加，输入拼音即可选用"
+				if s.wubi {
+					done = "已添加，输入该五笔编码即可选用"
+				}
+				ShowMessageBox(hwnd, "Qin书", done, MB_OK|MB_ICONINFORMATION|MB_TOPMOST)
 			}
 			return 0
 		case dictEditDelete:
-			idx, _, _ := procSendMessageW.Call(s.hList, lbGetCurSel, 0, 0)
-			if int(idx) < 0 || int(idx) >= len(s.entries) {
-				ShowMessageBox(hwnd, "Qin书", "请先在列表中选择一条词条", MB_OK|MB_ICONINFORMATION|MB_TOPMOST)
-				return 0
-			}
-			e := s.entries[int(idx)]
-			if err := s.app.eng.Dict.RemovePinyinEntry(e.Word, e.Pinyin); err != nil {
+			err := s.deleteSelected()
+			if err == errDictNoSelection {
+				ShowMessageBox(hwnd, "Qin书", err.Error(), MB_OK|MB_ICONINFORMATION|MB_TOPMOST)
+			} else if err != nil {
 				ShowMessageBox(hwnd, "Qin书", err.Error(), MB_OK|MB_ICONERROR|MB_TOPMOST)
 			} else {
 				s.reloadList()
@@ -122,9 +220,11 @@ func dictEditorWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr
 }
 
 // openDictEditor 在 UI 线程上打开个人常用词库编辑窗口，并运行模态消息循环。
-func (a *App) openDictEditor() {
+// wubi=false 打开个人拼音词库，wubi=true 打开个人五笔词库；窗口内可随时切换。
+func (a *App) openDictEditor(wubi bool) {
 	if activeDictEditor != nil {
 		_, _, _ = procSetForegroundWindow.Call(activeDictEditor.hwnd)
+		activeDictEditor.setMode(wubi)
 		return
 	}
 
@@ -145,7 +245,7 @@ func (a *App) openDictEditor() {
 	title, _ := syscall.UTF16PtrFromString("Qin书 — 个人常用词库（升级不丢）")
 	screenW, _, _ := procGetSystemMetrics.Call(SM_CXSCREEN)
 	screenH, _, _ := procGetSystemMetrics.Call(SM_CYSCREEN)
-	const winW, winH = 560, 400
+	const winW, winH = 560, 440
 	x, y := (int(screenW)-winW)/2, (int(screenH)-winH)/2
 	hwnd, _, _ := procCreateWindowExW.Call(
 		WS_EX_TOPMOST,
@@ -159,7 +259,7 @@ func (a *App) openDictEditor() {
 		return
 	}
 
-	s := &dictEditorState{app: a, hwnd: hwnd}
+	s := &dictEditorState{app: a, hwnd: hwnd, wubi: wubi}
 	activeDictEditor = s
 
 	create := func(class, text string, style uint32, x, y, w, h int, id uintptr) uintptr {
@@ -174,17 +274,21 @@ func (a *App) openDictEditor() {
 		return hw
 	}
 
-	create("Static", "词语：", 0, 20, 20, 60, 20, 0)
-	create("Static", "拼音（连续全拼）：", 0, 210, 20, 150, 20, 0)
-	create("Static", "权重", 0, 465, 20, 60, 20, 0)
-	s.hWord = create("Edit", "", esAutoHScroll|wsTabStop|wsBorder, 20, 44, 180, 24, 0)
-	s.hPinyin = create("Edit", "", esAutoHScroll|wsTabStop|wsBorder, 210, 44, 180, 24, 0)
-	s.hWeight = create("Edit", "3000", esAutoHScroll|wsTabStop|wsBorder, 465, 44, 70, 24, 0)
-	create("Button", "添加 / 更新", bsDefPushButton|wsTabStop, 20, 82, 120, 28, dictEditAdd)
-	create("Button", "删除选中", wsTabStop, 155, 82, 100, 28, dictEditDelete)
-	create("Button", "关闭", wsTabStop, 440, 82, 95, 28, dictEditClose)
-	s.hList = create("ListBox", "", lbsNotify|wsVScroll|wsTabStop|wsBorder, 20, 124, 515, 220, 0)
-	s.reloadList()
+	// 词库类型切换：个人拼音词库 / 个人五笔词库
+	s.hRadioPinyin = create("Button", "个人拼音词库", bsAutoRadioButton|wsGroup|wsTabStop, 20, 14, 120, 24, dictEditModePiny)
+	s.hRadioWubi = create("Button", "个人五笔词库", bsAutoRadioButton|wsTabStop, 150, 14, 120, 24, dictEditModeWubi)
+
+	create("Static", "词语：", 0, 20, 48, 60, 20, 0)
+	s.hCodeLabel = create("Static", "", 0, 210, 48, 180, 20, 0)
+	create("Static", "权重", 0, 465, 48, 60, 20, 0)
+	s.hWord = create("Edit", "", esAutoHScroll|wsTabStop|wsBorder, 20, 72, 180, 24, 0)
+	s.hCode = create("Edit", "", esAutoHScroll|wsTabStop|wsBorder, 210, 72, 180, 24, 0)
+	s.hWeight = create("Edit", "", esAutoHScroll|wsTabStop|wsBorder, 465, 72, 70, 24, 0)
+	create("Button", "添加 / 更新", bsDefPushButton|wsTabStop, 20, 110, 120, 28, dictEditAdd)
+	create("Button", "删除选中", wsTabStop, 155, 110, 100, 28, dictEditDelete)
+	create("Button", "关闭", wsTabStop, 440, 110, 95, 28, dictEditClose)
+	s.hList = create("ListBox", "", lbsNotify|wsVScroll|wsTabStop|wsBorder, 20, 152, 515, 240, 0)
+	s.applyMode()
 
 	var msg msgStruct
 	for activeDictEditor != nil {

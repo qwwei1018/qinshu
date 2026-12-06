@@ -85,6 +85,7 @@ const (
 	cmdShowLanPin   = 1043
 	cmdCheckUpdate  = 1044
 	cmdEditUserDict = 1045
+	cmdEditWubiDict = 1046
 	cmdExitApp      = 1099
 )
 
@@ -801,6 +802,7 @@ func (a *App) showContextMenu(hwnd uintptr) {
 	appendMenuItem(menu, MF_SEPARATOR, 0, "")
 	appendMenuItem(menu, MF_STRING, cmdEditPhrases, "编辑自定义短语 (phrases.txt)")
 	appendMenuItem(menu, MF_STRING, cmdEditUserDict, "编辑个人常用词库（词语+拼音）")
+	appendMenuItem(menu, MF_STRING, cmdEditWubiDict, "编辑个人五笔词库（词语+五笔编码）")
 	appendMenuItem(menu, MF_STRING, cmdOpenDataDir, "打开个人词库目录")
 	appendMenuItem(menu, MF_STRING, cmdReloadDict, "重新加载词库与短语")
 	appendMenuItem(menu, MF_STRING, cmdShowLanPin, fmt.Sprintf("查看局域网同步配对码 (%s)", cfg.LanSyncPin))
@@ -875,7 +877,10 @@ func (a *App) handleMenuCommand(cmd int) {
 		OpenFolderInExplorer(a.eng.Dict.PhrasesPath())
 		return
 	case cmd == cmdEditUserDict:
-		a.openDictEditor()
+		a.openDictEditor(false)
+		return
+	case cmd == cmdEditWubiDict:
+		a.openDictEditor(true)
 		return
 	case cmd == cmdOpenDataDir:
 		OpenFolderInExplorer(config.UserDataDir(a.baseDir))

@@ -390,3 +390,99 @@ func TestUserPinyinEntryAddUpdateRemove(t *testing.T) {
 		t.Fatalf("expected no entries after remove, got %+v", got)
 	}
 }
+
+func TestUserWubiEntryAddUpdateRemove(t *testing.T) {
+	d, dir := setupTestDict(t)
+
+	if err := d.AddWubiEntry("测试词", "YXIP", 6000); err != nil {
+		t.Fatalf("AddWubiEntry: %v", err)
+	}
+	entries := d.UserWubiEntries()
+	if len(entries) != 1 || entries[0].Word != "测试词" || entries[0].Code != "yxip" || entries[0].Weight != 6000 {
+		t.Fatalf("unexpected entries after add: %+v", entries)
+	}
+	cands := d.QueryWubi("yxip", false, 5)
+	if len(cands) == 0 || cands[0].Text != "测试词" {
+		t.Fatalf("added wubi word not queryable: %+v", cands)
+	}
+
+	for _, bad := range []string{"", "abcdz", "abcde", "ab1", "编码"} {
+		if err := d.AddWubiEntry("坏词", bad, 6000); err == nil {
+			t.Fatalf("expected invalid wubi code %q to be rejected", bad)
+		}
+	}
+	if err := d.AddWubiEntry("带 空格", "aa", 6000); err == nil {
+		t.Fatalf("expected word containing space to be rejected")
+	}
+	if got := d.UserWubiEntries(); len(got) != 1 {
+		t.Fatalf("invalid entries should not be persisted, got %+v", got)
+	}
+
+	if err := d.AddWubiEntry("测试词", "yxip", 8000); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	entries = d.UserWubiEntries()
+	if len(entries) != 1 || entries[0].Weight != 8000 {
+		t.Fatalf("unexpected entries after update: %+v", entries)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dir, "wubi86_extra.txt"))
+	if err != nil || !strings.Contains(string(raw), "yxip\t测试词\t8000") {
+		t.Fatalf("user wubi file not persisted: %q, err=%v", raw, err)
+	}
+
+	if err := d.RemoveWubiEntry("测试词", "yxip"); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if got := d.UserWubiEntries(); len(got) != 0 {
+		t.Fatalf("expected no entries after remove, got %+v", got)
+	}
+	for _, c := range d.QueryWubi("yxip", false, 30) {
+		if c.Text == "测试词" {
+			t.Fatalf("removed wubi word still queryable: %+v", c)
+		}
+	}
+}
+
+func TestUserWubiEntryMergesExistingExtraFile(t *testing.T) {
+	d, dir := setupTestDict(t)
+	extra := filepath.Join(dir, "wubi86_extra.txt")
+
+	// 模拟「下载十万大词库」脚本追加导入的内容：无文件头、含注释、重复行与缺省权重行
+	if err := os.WriteFile(extra, []byte("# 旧注释\naa\t旧词\t200\nAA\t旧词\t300\nxx\t另一词\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d.Reload()
+
+	entries := d.UserWubiEntries()
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 deduped entries, got %+v", entries)
+	}
+	if entries[0].Code != "aa" || entries[0].Word != "旧词" || entries[0].Weight != 300 {
+		t.Fatalf("expected dedup to keep max weight, got %+v", entries[0])
+	}
+	if entries[1].Code != "xx" || entries[1].Word != "另一词" || entries[1].Weight != 100 {
+		t.Fatalf("expected entry without weight to default to 100, got %+v", entries[1])
+	}
+
+	if err := d.AddWubiEntry("新词", "bb", 6000); err != nil {
+		t.Fatalf("AddWubiEntry: %v", err)
+	}
+	if err := d.RemoveWubiEntry("旧词", "aa"); err != nil {
+		t.Fatalf("RemoveWubiEntry: %v", err)
+	}
+	raw, err := os.ReadFile(extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(raw)
+	if strings.Contains(content, "旧词") || !strings.Contains(content, "xx\t另一词\t100") || !strings.Contains(content, "bb\t新词\t6000") {
+		t.Fatalf("unexpected wubi86_extra.txt after edit: %q", content)
+	}
+	if got := d.UserWubiEntries(); len(got) != 2 {
+		t.Fatalf("expected 2 entries after edit, got %+v", got)
+	}
+	if cands := d.QueryWubi("bb", false, 5); len(cands) == 0 || cands[0].Text != "新词" {
+		t.Fatalf("added wubi word not queryable: %+v", cands)
+	}
+}

@@ -273,6 +273,191 @@ func (d *Dictionary) RemovePinyinEntry(word, pinyin string) error {
 	return nil
 }
 
+// UserWubiEntry 表示用户在设置窗口里添加的一条个人五笔词条。
+type UserWubiEntry struct {
+	Word   string
+	Code   string
+	Weight int
+}
+
+const (
+	// DefaultUserWubiWeight 个人五笔词默认权重，高于内置五笔码表最大权重（5000），
+	// 保证个人词默认排在同码候选首位。
+	DefaultUserWubiWeight = 6000
+	maxUserWubiWeight     = 15000
+)
+
+// NormalizeUserWubiCode 校验并规范化 86 版五笔编码：仅允许 1~4 个字母 a~y
+// （z 为通配反查键，不能出现在编码中）。
+func NormalizeUserWubiCode(s string) (string, bool) {
+	code := strings.ToLower(strings.TrimSpace(s))
+	if len(code) == 0 || len(code) > 4 {
+		return "", false
+	}
+	for i := 0; i < len(code); i++ {
+		if code[i] < 'a' || code[i] >= 'z' {
+			return "", false
+		}
+	}
+	return code, true
+}
+
+// parseUserWubiLine 解析个人五笔词库行，格式与内置码表一致：五笔编码<TAB>词语<TAB>权重。
+func parseUserWubiLine(line string) (UserWubiEntry, bool) {
+	line = strings.TrimSpace(strings.TrimPrefix(line, "\ufeff"))
+	if line == "" || strings.HasPrefix(line, "#") {
+		return UserWubiEntry{}, false
+	}
+	cols := strings.Fields(line)
+	if len(cols) < 2 {
+		return UserWubiEntry{}, false
+	}
+	weight := 100
+	if len(cols) >= 3 {
+		if w, err := strconv.Atoi(cols[2]); err == nil {
+			weight = w
+		}
+	}
+	code := strings.ToLower(cols[0])
+	if code == "" {
+		return UserWubiEntry{}, false
+	}
+	return UserWubiEntry{Word: cols[1], Code: code, Weight: weight}, true
+}
+
+func (d *Dictionary) userWubiPath() string {
+	return filepath.Join(d.userDataDir, "wubi86_extra.txt")
+}
+
+// readUserWubiEntriesLocked 读取个人五笔词库，并按「编码+词语」去重（保留最大权重，与 Reload 的去重规则一致）。
+// 文件不存在时返回空列表；其他读取错误原样返回，避免后续写入时误清空已有词库。
+func (d *Dictionary) readUserWubiEntriesLocked() ([]UserWubiEntry, error) {
+	f, err := os.Open(d.userWubiPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	var out []UserWubiEntry
+	best := make(map[string]int)
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		e, ok := parseUserWubiLine(sc.Text())
+		if !ok || e.Word == "" {
+			continue
+		}
+		key := e.Code + "\x00" + e.Word
+		if idx, exists := best[key]; exists {
+			if e.Weight > out[idx].Weight {
+				out[idx].Weight = e.Weight
+			}
+			continue
+		}
+		best[key] = len(out)
+		out = append(out, e)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (d *Dictionary) writeUserWubiEntriesLocked(entries []UserWubiEntry) error {
+	if err := os.MkdirAll(d.userDataDir, 0o755); err != nil {
+		return err
+	}
+	var b strings.Builder
+	b.WriteString("# Qin书个人五笔词库：每行 五笔编码<TAB>词语<TAB>权重\n")
+	for _, e := range entries {
+		b.WriteString(e.Code)
+		b.WriteByte('\t')
+		b.WriteString(e.Word)
+		b.WriteByte('\t')
+		b.WriteString(strconv.Itoa(e.Weight))
+		b.WriteByte('\n')
+	}
+	return os.WriteFile(d.userWubiPath(), []byte(b.String()), 0o644)
+}
+
+// UserWubiEntries 返回个人五笔词库中的全部词条。
+func (d *Dictionary) UserWubiEntries() []UserWubiEntry {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	entries, _ := d.readUserWubiEntriesLocked()
+	return entries
+}
+
+// AddWubiEntry 添加或更新一条个人五笔词条，并立即重载词库。
+func (d *Dictionary) AddWubiEntry(word, code string, weight int) error {
+	word = strings.TrimSpace(word)
+	if word == "" || strings.ContainsAny(word, " \t\r\n") {
+		return fmt.Errorf("词语不能为空且不能包含空格")
+	}
+	norm, ok := NormalizeUserWubiCode(code)
+	if !ok {
+		return fmt.Errorf("五笔编码须为 1~4 个字母（a~y，不含通配键 z）")
+	}
+	if weight <= 0 {
+		weight = DefaultUserWubiWeight
+	}
+	if weight > maxUserWubiWeight {
+		weight = maxUserWubiWeight
+	}
+	d.mu.Lock()
+	entries, err := d.readUserWubiEntriesLocked()
+	if err != nil {
+		d.mu.Unlock()
+		return fmt.Errorf("读取个人五笔词库失败: %w", err)
+	}
+	kept := make([]UserWubiEntry, 0, len(entries)+1)
+	for _, e := range entries {
+		if e.Word == word && e.Code == norm {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	kept = append(kept, UserWubiEntry{Word: word, Code: norm, Weight: weight})
+	err = d.writeUserWubiEntriesLocked(kept)
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	d.Reload()
+	return nil
+}
+
+// RemoveWubiEntry 删除一条个人五笔词条，并立即重载词库。
+func (d *Dictionary) RemoveWubiEntry(word, code string) error {
+	word = strings.TrimSpace(word)
+	norm, ok := NormalizeUserWubiCode(code)
+	if !ok {
+		return fmt.Errorf("五笔编码须为 1~4 个字母（a~y，不含通配键 z）")
+	}
+	d.mu.Lock()
+	entries, err := d.readUserWubiEntriesLocked()
+	if err != nil {
+		d.mu.Unlock()
+		return fmt.Errorf("读取个人五笔词库失败: %w", err)
+	}
+	kept := make([]UserWubiEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.Word == word && e.Code == norm {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	err = d.writeUserWubiEntriesLocked(kept)
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	d.Reload()
+	return nil
+}
+
 // Stats 返回当前已加载词库的条目统计。
 func (d *Dictionary) Stats() Stats {
 	d.mu.RLock()
