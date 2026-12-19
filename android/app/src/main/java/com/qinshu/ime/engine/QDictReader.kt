@@ -44,6 +44,9 @@ class QDictReader private constructor(
     private val emojiEntryOff: Int
 
     private val strPoolOff: Int
+    private val scratchBytes = object : ThreadLocal<ByteArray>() {
+        override fun initialValue(): ByteArray = ByteArray(128)
+    }
 
     init {
         buf.order(ByteOrder.LITTLE_ENDIAN)
@@ -97,7 +100,8 @@ class QDictReader private constructor(
 
     fun lookupEnglishExact(word: String): DictEntry? {
         if (word.isEmpty() || enCount == 0) return null
-        val target = word.lowercase().toByteArray(StandardCharsets.UTF_8)
+        val isAscii = isAscii(word)
+        val utf8Fallback = if (isAscii) null else word.lowercase().toByteArray(StandardCharsets.UTF_8)
         var lo = 0
         var hi = enCount - 1
         while (lo <= hi) {
@@ -105,7 +109,11 @@ class QDictReader private constructor(
             val recOff = enOff + mid * 8
             val sOff = buf.getInt(recOff)
             val sLen = buf.getShort(recOff + 4).toInt() and 0xFFFF
-            val cmp = comparePoolBytes(sOff, sLen, target)
+            val cmp = if (utf8Fallback == null) {
+                comparePoolAsciiLower(sOff, sLen, word)
+            } else {
+                comparePoolBytes(sOff, sLen, utf8Fallback)
+            }
             when {
                 cmp == 0 -> {
                     val weight = buf.getShort(recOff + 6).toInt() and 0xFFFF
@@ -120,7 +128,8 @@ class QDictReader private constructor(
 
     fun lookupEnglishPrefix(prefix: String, limit: Int = 12): List<DictEntry> {
         if (prefix.isEmpty() || enCount == 0) return emptyList()
-        val target = prefix.lowercase().toByteArray(StandardCharsets.UTF_8)
+        val isAscii = isAscii(prefix)
+        val utf8Fallback = if (isAscii) null else prefix.lowercase().toByteArray(StandardCharsets.UTF_8)
         var lo = 0
         var hi = enCount
         while (lo < hi) {
@@ -128,11 +137,12 @@ class QDictReader private constructor(
             val recOff = enOff + mid * 8
             val sOff = buf.getInt(recOff)
             val sLen = buf.getShort(recOff + 4).toInt() and 0xFFFF
-            if (comparePoolBytes(sOff, sLen, target) < 0) {
-                lo = mid + 1
+            val cmp = if (utf8Fallback == null) {
+                comparePoolAsciiLower(sOff, sLen, prefix)
             } else {
-                hi = mid
+                comparePoolBytes(sOff, sLen, utf8Fallback)
             }
+            if (cmp < 0) lo = mid + 1 else hi = mid
         }
         val out = ArrayList<DictEntry>(limit)
         var idx = lo
@@ -142,7 +152,12 @@ class QDictReader private constructor(
             val recOff = enOff + idx * 8
             val sOff = buf.getInt(recOff)
             val sLen = buf.getShort(recOff + 4).toInt() and 0xFFFF
-            if (!poolStartsWith(sOff, sLen, target)) break
+            val matched = if (utf8Fallback == null) {
+                poolStartsWithAsciiLower(sOff, sLen, prefix)
+            } else {
+                poolStartsWith(sOff, sLen, utf8Fallback)
+            }
+            if (!matched) break
             val weight = buf.getShort(recOff + 6).toInt() and 0xFFFF
             out.add(DictEntry(readPoolString(sOff, sLen), weight))
             idx++
@@ -160,7 +175,7 @@ class QDictReader private constructor(
         limit: Int,
     ): List<DictEntry> {
         if (count == 0 || key.isEmpty()) return emptyList()
-        val target = key.toByteArray(StandardCharsets.UTF_8)
+        val utf8Fallback = if (isAscii(key)) null else key.toByteArray(StandardCharsets.UTF_8)
         var lo = 0
         var hi = count - 1
         while (lo <= hi) {
@@ -168,7 +183,11 @@ class QDictReader private constructor(
             val recOff = keyTableOff + mid * 12
             val sOff = buf.getInt(recOff)
             val sLen = buf.getShort(recOff + 4).toInt() and 0xFFFF
-            val cmp = comparePoolBytes(sOff, sLen, target)
+            val cmp = if (utf8Fallback == null) {
+                comparePoolAscii(sOff, sLen, key)
+            } else {
+                comparePoolBytes(sOff, sLen, utf8Fallback)
+            }
             when {
                 cmp == 0 -> {
                     val entryCount = buf.getShort(recOff + 6).toInt() and 0xFFFF
@@ -200,7 +219,8 @@ class QDictReader private constructor(
         maxPerKey: Int,
     ): List<Pair<String, DictEntry>> {
         if (count == 0 || prefix.isEmpty()) return emptyList()
-        val target = prefix.toByteArray(StandardCharsets.UTF_8)
+        val utf8Fallback = if (isAscii(prefix)) null else prefix.toByteArray(StandardCharsets.UTF_8)
+        val targetByteLen = utf8Fallback?.size ?: prefix.length
         var lo = 0
         var hi = count
         while (lo < hi) {
@@ -208,7 +228,12 @@ class QDictReader private constructor(
             val recOff = keyTableOff + mid * 12
             val sOff = buf.getInt(recOff)
             val sLen = buf.getShort(recOff + 4).toInt() and 0xFFFF
-            if (comparePoolBytes(sOff, sLen, target) < 0) lo = mid + 1 else hi = mid
+            val cmp = if (utf8Fallback == null) {
+                comparePoolAscii(sOff, sLen, prefix)
+            } else {
+                comparePoolBytes(sOff, sLen, utf8Fallback)
+            }
+            if (cmp < 0) lo = mid + 1 else hi = mid
         }
         val out = ArrayList<Pair<String, DictEntry>>(maxKeys * maxPerKey)
         var idx = lo
@@ -217,8 +242,13 @@ class QDictReader private constructor(
             val recOff = keyTableOff + idx * 12
             val sOff = buf.getInt(recOff)
             val sLen = buf.getShort(recOff + 4).toInt() and 0xFFFF
-            if (!poolStartsWith(sOff, sLen, target)) break
-            if (sLen > target.size) {
+            val matched = if (utf8Fallback == null) {
+                poolStartsWithAscii(sOff, sLen, prefix)
+            } else {
+                poolStartsWith(sOff, sLen, utf8Fallback)
+            }
+            if (!matched) break
+            if (sLen > targetByteLen) {
                 val fullKey = readPoolString(sOff, sLen)
                 val entryCount = buf.getShort(recOff + 6).toInt() and 0xFFFF
                 val firstIdx = buf.getInt(recOff + 8)
@@ -235,6 +265,58 @@ class QDictReader private constructor(
             idx++
         }
         return out
+    }
+
+    private fun isAscii(s: String): Boolean {
+        for (i in 0 until s.length) {
+            if (s[i].code >= 0x80) return false
+        }
+        return true
+    }
+
+    private fun asciiLowerCode(ch: Char): Int {
+        val c = ch.code
+        return if (c in 65..90) c + 32 else c
+    }
+
+    private fun comparePoolAscii(sOff: Int, sLen: Int, target: String): Int {
+        val base = strPoolOff + sOff
+        val minLen = minOf(sLen, target.length)
+        for (i in 0 until minLen) {
+            val a = buf.get(base + i).toInt() and 0xFF
+            val b = target[i].code
+            if (a != b) return a - b
+        }
+        return sLen - target.length
+    }
+
+    private fun comparePoolAsciiLower(sOff: Int, sLen: Int, target: String): Int {
+        val base = strPoolOff + sOff
+        val minLen = minOf(sLen, target.length)
+        for (i in 0 until minLen) {
+            val a = buf.get(base + i).toInt() and 0xFF
+            val b = asciiLowerCode(target[i])
+            if (a != b) return a - b
+        }
+        return sLen - target.length
+    }
+
+    private fun poolStartsWithAscii(sOff: Int, sLen: Int, prefix: String): Boolean {
+        if (sLen < prefix.length) return false
+        val base = strPoolOff + sOff
+        for (i in 0 until prefix.length) {
+            if ((buf.get(base + i).toInt() and 0xFF) != prefix[i].code) return false
+        }
+        return true
+    }
+
+    private fun poolStartsWithAsciiLower(sOff: Int, sLen: Int, prefix: String): Boolean {
+        if (sLen < prefix.length) return false
+        val base = strPoolOff + sOff
+        for (i in 0 until prefix.length) {
+            if ((buf.get(base + i).toInt() and 0xFF) != asciiLowerCode(prefix[i])) return false
+        }
+        return true
     }
 
     private fun comparePoolBytes(sOff: Int, sLen: Int, target: ByteArray): Int {
@@ -258,9 +340,17 @@ class QDictReader private constructor(
     }
 
     private fun readPoolString(sOff: Int, sLen: Int): String {
+        val base = strPoolOff + sOff
+        val reusable = scratchBytes.get()
+        if (reusable != null && sLen <= reusable.size) {
+            for (i in 0 until sLen) {
+                reusable[i] = buf.get(base + i)
+            }
+            return String(reusable, 0, sLen, StandardCharsets.UTF_8)
+        }
         val bytes = ByteArray(sLen)
         val dup: ByteBuffer = buf.duplicate()
-        dup.position(strPoolOff + sOff)
+        dup.position(base)
         dup.get(bytes)
         return String(bytes, StandardCharsets.UTF_8)
     }

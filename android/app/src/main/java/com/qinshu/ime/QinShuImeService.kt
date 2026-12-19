@@ -292,6 +292,7 @@ class QinShuImeService : InputMethodService() {
         engine.resetPhraseContext()
         keyboardView?.setT9Syllables(emptyList())
         releaseOverlayPanels()
+        userStore.releaseT9Index()
     }
 
     override fun onComputeInsets(outInsets: Insets) {
@@ -312,6 +313,12 @@ class QinShuImeService : InputMethodService() {
             releaseOverlayPanels()
             userStore.trimCache()
         }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        releaseOverlayPanels()
+        userStore.trimCache()
     }
 
     override fun onDestroy() {
@@ -585,6 +592,9 @@ class QinShuImeService : InputMethodService() {
     private fun toggleLayoutMode() {
         if (engine.hasBuffer()) commitRawBuffer()
         engine.layoutMode = if (engine.layoutMode == LayoutMode.QWERTY) LayoutMode.T9 else LayoutMode.QWERTY
+        if (engine.layoutMode == LayoutMode.QWERTY) {
+            userStore.releaseT9Index()
+        }
         prefs.layoutMode = engine.layoutMode
         keyboardView?.setState(engine.layoutMode, engine.languageMode)
     }

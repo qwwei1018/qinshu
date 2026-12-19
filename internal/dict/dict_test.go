@@ -22,7 +22,9 @@ func setupTestDict(t *testing.T) (*Dictionary, string) {
 			t.Fatalf("write %s: %v", f, err)
 		}
 	}
-	return New(tmp), tmp
+	d := New(tmp)
+	t.Cleanup(d.Close)
+	return d, tmp
 }
 
 func TestSentenceCompositionAndPrefixSearch(t *testing.T) {
@@ -160,6 +162,7 @@ func TestDynamicFrequencySmartPromotionAndPersistence(t *testing.T) {
 	// 4. 持久化落盘后重新加载词库仍保持首位
 	d.FlushUserDict()
 	reloaded := New(tmp)
+	defer reloaded.Close()
 	recheck := reloaded.QueryPinyin("shi", false, nil, false, 40)
 	if len(recheck) == 0 || recheck[0].Text != target {
 		t.Fatalf("expected persisted #1 %q after reload, got %+v", target, recheck[:3])
@@ -251,6 +254,7 @@ func TestWubiMultiCharProjectsToPinyinSync(t *testing.T) {
 	}
 
 	d := NewWithUserDir(dir, dir)
+	defer d.Close()
 	d.BoostWordBy("wubi", "pvhj", "安卓", 6000)
 	d.BoostWordBy("wubi", "a", "工", 2000)
 
@@ -327,6 +331,7 @@ func TestTopKMultiCandidateAndBigramAssociation(t *testing.T) {
 	// 4. 验证落盘持久化与局域网增量导出/合并
 	d.FlushUserDict()
 	d2 := NewWithUserDir(dir, dir)
+	defer d2.Close()
 	cReloaded := d2.QueryPinyin("panzhonjiank", true, rules, false, 10)
 	if len(cReloaded) == 0 || cReloaded[0].Text != "盘中监控" {
 		t.Fatalf("expected reloaded dict to preserve bigram ranking for 'panzhonjiank', got %+v", cReloaded)
@@ -511,5 +516,98 @@ func TestBoostWordByDemotionAndClamp(t *testing.T) {
 	d.BoostWordBy("command", "fh", "「」", 0)
 	if got := d.GetUserBonus("command", "fh", "「」"); got != defaultBoostDelta {
 		t.Fatalf("expected zero delta to fall back to default boost, got %d", got)
+	}
+}
+
+func TestDesktopQDictCacheReuseInvalidationAndOplogCompact(t *testing.T) {
+	d, tmp := setupTestDict(t)
+	defer d.Close()
+	if d.base == nil {
+		t.Fatalf("expected desktop mmap cache to be active")
+	}
+
+	cachePath := filepath.Join(tmp, desktopDictCacheFileName)
+	info1, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatalf("expected cache file at %s: %v", cachePath, err)
+	}
+
+	// 验证五笔反查提示、拼音反查提示、英文大小写前缀、z 键通配均正常
+	wb := d.QueryWubi("khlg", true, 10)
+	if len(wb) == 0 || !strings.HasPrefix(wb[0].Hint, "拼:") {
+		t.Fatalf("expected wubi candidate with pinyin hint for khlg, got %+v", wb)
+	}
+	py := d.QueryPinyin("zhong", false, nil, true, 10)
+	hasWubiHint := false
+	for _, c := range py {
+		if strings.HasPrefix(c.Hint, "五:") {
+			hasWubiHint = true
+			break
+		}
+	}
+	if !hasWubiHint {
+		t.Fatalf("expected at least one pinyin candidate with wubi hint, got %+v", py)
+	}
+	zw := d.QueryWubi("kzl", false, 10)
+	if len(zw) == 0 {
+		t.Fatalf("expected z-wildcard wubi matches for kzl")
+	}
+	en := d.QueryEnglish("PR", 10)
+	if len(en) == 0 || en[0].Text != strings.ToUpper(en[0].Text) {
+		t.Fatalf("expected uppercase english prefix matches for PR, got %+v", en)
+	}
+
+	// 重新打开应直接复用缓存，不重写文件
+	d2 := New(tmp)
+	defer d2.Close()
+	info2, err := os.Stat(cachePath)
+	if err != nil || !info1.ModTime().Equal(info2.ModTime()) {
+		t.Fatalf("expected cache reuse without rebuild: err=%v t1=%v t2=%v", err, info1.ModTime(), info2.ModTime())
+	}
+
+	// 写入重复 oplog 记录，验证重启自动压缩且保留最大 Bonus 与流水号
+	oplog := filepath.Join(tmp, "sync_oplog.jsonl")
+	rawLog := strings.Join([]string{
+		`{"seq":1,"kind":"freq","source":"pinyin","code":"shi","word":"是","bonus":600,"updated_at_ms":100}`,
+		`{"seq":2,"kind":"freq","source":"pinyin","code":"shi","word":"是","bonus":1800,"updated_at_ms":200}`,
+		`{"seq":3,"kind":"freq","source":"pinyin","code":"wo","word":"我","bonus":600,"updated_at_ms":300}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(oplog, []byte(rawLog), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d2.Reload()
+	if d2.SyncSeq() != 3 {
+		t.Fatalf("expected SyncSeq=3 after compact, got %d", d2.SyncSeq())
+	}
+	if len(d2.syncOps) != 2 {
+		t.Fatalf("expected 2 compacted syncOps, got %d", len(d2.syncOps))
+	}
+	ops, _ := d2.ExportDelta(0, true)
+	foundShi := false
+	for _, op := range ops {
+		if op.Code == "shi" && op.Word == "是" && op.Bonus == 1800 {
+			foundShi = true
+		}
+	}
+	if !foundShi {
+		t.Fatalf("expected compacted oplog to keep latest bonus 1800 for shi->是, got %+v", ops)
+	}
+
+	// 修改内置 wubi86.txt 后 Reload 应自动重建缓存并命中新词
+	d2.Close()
+	wbPath := filepath.Join(tmp, "wubi86.txt")
+	wbRaw, err := os.ReadFile(wbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wbRaw = append(wbRaw, []byte("\nqqqq\t缓存测试词\t9999\n")...)
+	if err := os.WriteFile(wbPath, wbRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d3 := New(tmp)
+	defer d3.Close()
+	hit := d3.QueryWubi("qqqq", false, 5)
+	if len(hit) == 0 || hit[0].Text != "缓存测试词" {
+		t.Fatalf("expected rebuilt cache to contain '缓存测试词', got %+v", hit)
 	}
 }

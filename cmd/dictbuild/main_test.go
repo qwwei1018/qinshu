@@ -49,3 +49,22 @@ func TestWriteQDictHeader(t *testing.T) {
 		t.Fatalf("bad version: %d", ver)
 	}
 }
+
+func TestStringPoolSuffixPacking(t *testing.T) {
+	sp := newStringPool()
+	samples := []string{"zhongguo", "guo", "o", "中国", "国", "中华民国", "94664486", "4486", "hello", "lo"}
+	for _, s := range samples {
+		sp.collect(s)
+	}
+	sp.pack()
+	if len(sp.buf) >= len("zhongguoguoo中国国中华民国946644864486hellolo") {
+		t.Fatalf("expected suffix packing to shrink buffer, got %d bytes (%q)", len(sp.buf), string(sp.buf))
+	}
+	for _, s := range samples {
+		off, ln := sp.intern(s)
+		got := string(sp.buf[off : off+uint32(ln)])
+		if got != s {
+			t.Fatalf("suffix-packed lookup mismatch for %q: got %q (off=%d len=%d)", s, got, off, ln)
+		}
+	}
+}

@@ -21,6 +21,7 @@ func main() {
 	baseDir := config.BaseDir()
 	cfg := config.Load(baseDir)
 	dictionary := dict.New(filepath.Join(baseDir, "data"))
+	defer dictionary.Close()
 
 	// 支持批处理脚本非交互一键导入外部大词库
 	if *importKind != "" && *importFile != "" {

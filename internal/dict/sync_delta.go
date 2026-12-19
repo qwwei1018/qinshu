@@ -48,6 +48,14 @@ func (d *Dictionary) initSyncStoreLocked() {
 			}
 		}
 	}
+	// 启动时顺带压缩历史重复 oplog，避免长期运行后内存与磁盘膨胀
+	if len(d.syncOps) > 0 {
+		compacted := compactOps(d.syncOps)
+		if len(compacted) < len(d.syncOps) {
+			d.syncOps = compacted
+			d.rewriteSyncLogLocked()
+		}
+	}
 }
 
 func (d *Dictionary) appendSyncOpLocked(op DeltaOp) {
@@ -166,7 +174,8 @@ func (d *Dictionary) wordToFullPinyinLocked(word string) string {
 	}
 	var sb strings.Builder
 	for _, r := range runes {
-		py := strings.ToLower(strings.TrimSpace(d.charToPinyin[string(r)]))
+		pyRaw, _ := d.lookupCharToPinyinLocked(string(r))
+		py := strings.ToLower(strings.TrimSpace(pyRaw))
 		if py == "" {
 			return ""
 		}

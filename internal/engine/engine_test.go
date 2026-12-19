@@ -30,7 +30,10 @@ func setupTestEngine(t *testing.T) (*Engine, string) {
 	cfg := config.Default()
 	d := dict.New(dataDir)
 	eng := New(cfg, d, tmpDir)
-	t.Cleanup(func() { eng.Flush() })
+	t.Cleanup(func() {
+		eng.Flush()
+		d.Close()
+	})
 	return eng, tmpDir
 }
 

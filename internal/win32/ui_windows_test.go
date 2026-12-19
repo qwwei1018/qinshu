@@ -32,6 +32,7 @@ func TestRunAppExitViaCommandAndCloseButton(t *testing.T) {
 
 	cfg := config.Default()
 	d := dict.New(dataDir)
+	t.Cleanup(d.Close)
 	eng := engine.New(cfg, d, tmpDir)
 
 	done := make(chan error, 1)

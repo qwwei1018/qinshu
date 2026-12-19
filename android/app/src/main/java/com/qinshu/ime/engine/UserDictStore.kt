@@ -132,6 +132,11 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         t9UserIndex = null
     }
 
+    /** 释放仅九宫格模式需要的全量倒排索引，避免闲置或全键盘模式下长期驻留堆内存。 */
+    fun releaseT9Index() {
+        t9UserIndex = null
+    }
+
     /** 添加或更新一条个人拼音词条；连续全拼作为查询 key，写入应用私有 SQLite，覆盖安装不丢。 */
     fun addPinyinEntry(word: String, pinyin: String, weight: Int): Boolean {
         val w = word.trim()
@@ -167,7 +172,7 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     @Synchronized
     private fun ensureT9UserIndex(): Map<String, List<T9FreqItem>> {
         t9UserIndex?.let { return it }
-        val grouped = HashMap<String, HashMap<String, T9FreqItem>>(128)
+        val grouped = HashMap<String, HashMap<String, T9FreqItem>>()
         readableDatabase.rawQuery(
             "SELECT code, word, bonus, last_used_ms, pinned FROM user_freq WHERE source='pinyin' AND deleted=0",
             null,
@@ -194,6 +199,10 @@ class UserDictStore(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                     bucket[word] = T9FreqItem(code = code, item = item)
                 }
             }
+        }
+        if (grouped.isEmpty()) {
+            t9UserIndex = emptyMap()
+            return emptyMap()
         }
         val built = HashMap<String, List<T9FreqItem>>(grouped.size)
         for ((k, bucket) in grouped) {

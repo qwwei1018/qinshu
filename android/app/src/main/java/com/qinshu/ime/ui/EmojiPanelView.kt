@@ -39,6 +39,7 @@ class EmojiPanelView(
     private var theme: QinTheme = QinTheme.CLASSIC_LIGHT
     private val density = resources.displayMetrics.density
     private val glyphPaint = Paint()
+    private val weChatSpanCache = HashMap<String, CharSequence>(8)
     private var activeCategory = 0
 
     private val skinToneBases = setOf("👍", "👎", "👌", "🙏", "💪", "👋", "👏", "🤝", "✌️", "☝️", "🫶", "🙌", "✊", "👊")
@@ -229,17 +230,20 @@ class EmojiPanelView(
                 }
                 val em = items[position]
                 if (WeChatEmojiDrawable.supports(em)) {
-                    tv.text = WeChatEmojiDrawable.toSpannable(em, (26 * density).toInt())
+                    tv.text = weChatSpanCache.getOrPut(em) {
+                        WeChatEmojiDrawable.toSpannable(em, (26 * density).toInt())
+                    }
                     tv.background = null
                     tv.setPadding(0, (6 * density).toInt(), 0, (6 * density).toInt())
                 } else if (em.startsWith("[")) {
                     tv.text = em
                     tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
                     tv.setTextColor(theme.capsuleText)
-                    tv.background = GradientDrawable().apply {
-                        setColor(theme.capsuleBg)
-                        cornerRadius = 8f * density
+                    val bg = (tv.background as? GradientDrawable) ?: GradientDrawable().also {
+                        tv.background = it
                     }
+                    bg.setColor(theme.capsuleBg)
+                    bg.cornerRadius = 8f * density
                     tv.setPadding((2 * density).toInt(), (9 * density).toInt(), (2 * density).toInt(), (9 * density).toInt())
                 } else {
                     tv.text = em

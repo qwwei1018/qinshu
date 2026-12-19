@@ -56,6 +56,7 @@ func TestStarTopologyMultiPhoneIncrementalSync(t *testing.T) {
 	cfg.LanSyncPin = "839204"
 
 	d := dict.NewWithUserDir(dir, dir)
+	t.Cleanup(d.Close)
 	d.BoostWordBy("pinyin", "ceshi", "测试", 1500)
 	d.BoostWordBy("wubi", "a", "工", 2000) // 五笔不应被发给安卓也不应被覆盖
 

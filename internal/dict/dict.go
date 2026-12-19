@@ -44,15 +44,16 @@ type wordEntry struct {
 	weight int
 }
 
-type pinyinEntry struct {
-	word      string
-	weight    int
-	syllables string
+type initEntry struct {
+	word    string
+	weight  int
+	fullKey string
 }
 
 var phraseWeekdays = []string{"星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"}
 
 // Dictionary 管理五笔86、拼音（含简拼、模糊音与整句组词）、英文词库、自定义短语及异步防抖用户动态词频。
+// 内置只读大词库通过 desktop_dict.qdict 只读 mmap 按页映射（零 Go 堆常驻），个人扩充与学习数据在轻量 map 中实时叠加。
 type Dictionary struct {
 	mu sync.RWMutex
 
@@ -61,16 +62,16 @@ type Dictionary struct {
 	userDictPath string
 	phrasesPath  string
 
-	wubiMap           map[string][]wordEntry
-	wubiKeys          []string // 有序键表，支持 O(log N) 二分前缀查询
-	pinyinMap         map[string][]pinyinEntry
-	pinyinKeys        []string // 有序键表，支持 O(log N) 二分前缀查询
-	pinyinInitialsMap map[string][]pinyinEntry
-	englishPrefixMap  map[string][]wordEntry
-	phraseMap         map[string][]string // 自定义短语: abbr -> []template
-
-	wordToWubi   map[string]string
-	charToPinyin map[string]string
+	base              *desktopDict // 只读 mmap 内置词库
+	wubiExtra         map[string][]wordEntry
+	wubiExtraKeys     []string
+	pinyinExtra       map[string][]wordEntry
+	pinyinExtraKeys   []string
+	initExtra         map[string][]initEntry
+	englishExtra      []wordEntry // 仅当 mmap 缓存无法构建时的兜底内存英文词表
+	phraseMap         map[string][]string
+	wordToWubiExtra   map[string]string
+	charToPinyinExtra map[string]string
 
 	// source -> code -> word -> bonus
 	userFreq map[string]map[string]map[string]int
@@ -107,13 +108,12 @@ func NewWithUserDir(systemDataDir, userDataDir string) *Dictionary {
 		userDataDir:       userDataDir,
 		userDictPath:      filepath.Join(userDataDir, "user_dict.json"),
 		phrasesPath:       userPhrases,
-		wubiMap:           make(map[string][]wordEntry),
-		pinyinMap:         make(map[string][]pinyinEntry),
-		pinyinInitialsMap: make(map[string][]pinyinEntry),
-		englishPrefixMap:  make(map[string][]wordEntry),
+		wubiExtra:         make(map[string][]wordEntry),
+		pinyinExtra:       make(map[string][]wordEntry),
+		initExtra:         make(map[string][]initEntry),
 		phraseMap:         make(map[string][]string),
-		wordToWubi:        make(map[string]string),
-		charToPinyin:      make(map[string]string),
+		wordToWubiExtra:   make(map[string]string),
+		charToPinyinExtra: make(map[string]string),
 		userFreq: map[string]map[string]map[string]int{
 			"wubi":    make(map[string]map[string]int),
 			"pinyin":  make(map[string]map[string]int),
@@ -125,6 +125,17 @@ func NewWithUserDir(systemDataDir, userDataDir string) *Dictionary {
 	}
 	d.Reload()
 	return d
+}
+
+// Close 刷新待落盘用户词频并释放只读 mmap 词库句柄。
+func (d *Dictionary) Close() {
+	d.FlushUserDict()
+	d.mu.Lock()
+	if d.base != nil {
+		d.base.close()
+		d.base = nil
+	}
+	d.mu.Unlock()
 }
 
 // PhrasesPath 返回自定义短语文件路径。
@@ -463,21 +474,32 @@ func (d *Dictionary) Stats() Stats {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	var s Stats
-	s.WubiKeys = len(d.wubiMap)
-	for _, list := range d.wubiMap {
+	if d.base != nil {
+		s.WubiKeys = int(d.base.wubiKeyCount)
+		s.WubiEntries = d.base.wubiEntries
+		s.PinyinKeys = int(d.base.pyKeyCount)
+		s.PinyinEntries = d.base.pyEntries
+		s.EnglishEntries = int(d.base.enCount)
+	}
+	for k, list := range d.wubiExtra {
+		if d.base == nil {
+			s.WubiKeys++
+		} else if _, _, ok := d.base.findKeyBucket(d.base.wubiKeyCount, d.base.wubiKeyOff, k); !ok {
+			s.WubiKeys++
+		}
 		s.WubiEntries += len(list)
 	}
-	s.PinyinKeys = len(d.pinyinMap)
-	for _, list := range d.pinyinMap {
+	for k, list := range d.pinyinExtra {
+		if d.base == nil {
+			s.PinyinKeys++
+		} else if _, _, ok := d.base.findKeyBucket(d.base.pyKeyCount, d.base.pyKeyOff, k); !ok {
+			s.PinyinKeys++
+		}
 		s.PinyinEntries += len(list)
 	}
-	enSeen := make(map[string]bool)
-	for _, list := range d.englishPrefixMap {
-		for _, e := range list {
-			enSeen[e.word] = true
-		}
+	if len(d.englishExtra) > 0 {
+		s.EnglishEntries += len(d.englishExtra)
 	}
-	s.EnglishEntries = len(enSeen)
 	for _, list := range d.phraseMap {
 		s.PhraseEntries += len(list)
 	}
@@ -489,79 +511,68 @@ func (d *Dictionary) Stats() Stats {
 	return s
 }
 
-// Reload 重新加载全部内置词库、扩展词库、自定义短语与用户词频，并构建去重后的 O(log N) 有序前缀索引。
+// Reload 重新加载全部内置词库（优先只读 mmap 缓存）、扩展词库、自定义短语与用户词频。
 func (d *Dictionary) Reload() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	d.wubiMap = make(map[string][]wordEntry)
-	d.pinyinMap = make(map[string][]pinyinEntry)
-	d.pinyinInitialsMap = make(map[string][]pinyinEntry)
-	d.englishPrefixMap = make(map[string][]wordEntry)
+	if d.base != nil {
+		d.base.close()
+		d.base = nil
+	}
+	d.wubiExtra = make(map[string][]wordEntry)
+	d.wubiExtraKeys = nil
+	d.pinyinExtra = make(map[string][]wordEntry)
+	d.pinyinExtraKeys = nil
+	d.initExtra = make(map[string][]initEntry)
+	d.englishExtra = nil
 	d.phraseMap = make(map[string][]string)
-	d.wordToWubi = make(map[string]string)
-	d.charToPinyin = make(map[string]string)
+	d.wordToWubiExtra = make(map[string]string)
+	d.charToPinyinExtra = make(map[string]string)
 
-	d.loadWubi(filepath.Join(d.dataDir, "wubi86.txt"))
-	d.loadWubi(filepath.Join(d.userDataDir, "wubi86_extra.txt"))
-	d.loadPinyin(filepath.Join(d.dataDir, "pinyin.txt"))
-	d.loadPinyin(filepath.Join(d.userDataDir, "pinyin_extra.txt"))
-	d.loadEnglish(filepath.Join(d.dataDir, "english.txt"))
+	if dd, err := openOrBuildDesktopDict(d.dataDir, d.userDataDir); err == nil {
+		d.base = dd
+	} else {
+		// 缓存目录不可写或被其他进程锁定时平滑回退至纯内存加载
+		d.loadWubiExtra(filepath.Join(d.dataDir, "wubi86.txt"))
+		d.loadPinyinExtra(filepath.Join(d.dataDir, "pinyin.txt"))
+		d.loadEnglishExtra(filepath.Join(d.dataDir, "english.txt"))
+	}
+
+	d.loadWubiExtra(filepath.Join(d.userDataDir, "wubi86_extra.txt"))
+	d.loadPinyinExtra(filepath.Join(d.userDataDir, "pinyin_extra.txt"))
 	d.loadPhrases(d.phrasesPath)
 	d.loadUserDict()
 	d.initSyncStoreLocked()
 
-	d.wubiKeys = make([]string, 0, len(d.wubiMap))
-	for k, list := range d.wubiMap {
-		dedup := dedupWordEntries(list)
-		sort.Slice(dedup, func(i, j int) bool {
-			if dedup[i].weight != dedup[j].weight {
-				return dedup[i].weight > dedup[j].weight
-			}
-			return dedup[i].word < dedup[j].word
-		})
-		d.wubiMap[k] = dedup
-		d.wubiKeys = append(d.wubiKeys, k)
+	d.wubiExtraKeys = make([]string, 0, len(d.wubiExtra))
+	for k, list := range d.wubiExtra {
+		d.wubiExtra[k] = dedupSortWordSlice(list)
+		d.wubiExtraKeys = append(d.wubiExtraKeys, k)
 	}
-	sort.Strings(d.wubiKeys)
+	sort.Strings(d.wubiExtraKeys)
 
-	d.pinyinKeys = make([]string, 0, len(d.pinyinMap))
-	for k, list := range d.pinyinMap {
-		dedup := dedupPinyinEntries(list)
-		sort.Slice(dedup, func(i, j int) bool {
-			if dedup[i].weight != dedup[j].weight {
-				return dedup[i].weight > dedup[j].weight
-			}
-			return dedup[i].word < dedup[j].word
-		})
-		d.pinyinMap[k] = dedup
-		d.pinyinKeys = append(d.pinyinKeys, k)
+	d.pinyinExtraKeys = make([]string, 0, len(d.pinyinExtra))
+	for k, list := range d.pinyinExtra {
+		d.pinyinExtra[k] = dedupSortWordSlice(list)
+		d.pinyinExtraKeys = append(d.pinyinExtraKeys, k)
 	}
-	sort.Strings(d.pinyinKeys)
+	sort.Strings(d.pinyinExtraKeys)
 
-	for k, list := range d.pinyinInitialsMap {
-		dedup := dedupPinyinEntries(list)
-		sort.Slice(dedup, func(i, j int) bool {
-			if dedup[i].weight != dedup[j].weight {
-				return dedup[i].weight > dedup[j].weight
-			}
-			return dedup[i].word < dedup[j].word
-		})
-		d.pinyinInitialsMap[k] = dedup
+	for k, list := range d.initExtra {
+		d.initExtra[k] = dedupSortInitSlice(list, maxDesktopInitialsEntries)
 	}
 
-	for k, list := range d.englishPrefixMap {
-		dedup := dedupWordEntries(list)
+	if len(d.englishExtra) > 0 {
+		dedup := dedupWordEntries(d.englishExtra)
 		sort.Slice(dedup, func(i, j int) bool {
-			if dedup[i].weight != dedup[j].weight {
-				return dedup[i].weight > dedup[j].weight
-			}
-			if len(dedup[i].word) != len(dedup[j].word) {
-				return len(dedup[i].word) < len(dedup[j].word)
+			li, lj := strings.ToLower(dedup[i].word), strings.ToLower(dedup[j].word)
+			if li != lj {
+				return li < lj
 			}
 			return dedup[i].word < dedup[j].word
 		})
-		d.englishPrefixMap[k] = dedup
+		d.englishExtra = dedup
 	}
 }
 
@@ -579,16 +590,25 @@ func dedupWordEntries(list []wordEntry) []wordEntry {
 	return out
 }
 
-func dedupPinyinEntries(list []pinyinEntry) []pinyinEntry {
-	best := make(map[string]pinyinEntry, len(list))
+func dedupSortInitSlice(list []initEntry, limit int) []initEntry {
+	best := make(map[string]initEntry, len(list))
 	for _, e := range list {
 		if prev, ok := best[e.word]; !ok || e.weight > prev.weight {
 			best[e.word] = e
 		}
 	}
-	out := make([]pinyinEntry, 0, len(best))
+	out := make([]initEntry, 0, len(best))
 	for _, e := range best {
 		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].weight != out[j].weight {
+			return out[i].weight > out[j].weight
+		}
+		return out[i].word < out[j].word
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
 	}
 	return out
 }
@@ -696,7 +716,7 @@ func (d *Dictionary) AddPhrase(abbr, content string) error {
 	return err
 }
 
-func (d *Dictionary) loadWubi(path string) {
+func (d *Dictionary) loadWubiExtra(path string) {
 	f, err := os.Open(path)
 	if err != nil {
 		return
@@ -704,26 +724,15 @@ func (d *Dictionary) loadWubi(path string) {
 	defer f.Close()
 
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
-		line := strings.TrimSpace(strings.TrimPrefix(sc.Text(), "\ufeff"))
-		if line == "" || strings.HasPrefix(line, "#") {
+		code, word, weight, ok := parseWubiLine(sc.Text())
+		if !ok {
 			continue
 		}
-		parts := strings.Fields(line)
-		if len(parts) < 2 {
-			continue
-		}
-		code := strings.ToLower(parts[0])
-		word := parts[1]
-		weight := 100
-		if len(parts) >= 3 {
-			if w, err := strconv.Atoi(parts[2]); err == nil {
-				weight = w
-			}
-		}
-		d.wubiMap[code] = append(d.wubiMap[code], wordEntry{word: word, weight: weight})
-		if prev, ok := d.wordToWubi[word]; !ok || len(code) < len(prev) {
-			d.wordToWubi[word] = code
+		d.wubiExtra[code] = append(d.wubiExtra[code], wordEntry{word: word, weight: weight})
+		if prev, exists := d.wordToWubiExtra[word]; !exists || len(code) < len(prev) {
+			d.wordToWubiExtra[word] = code
 		}
 	}
 }
@@ -740,7 +749,7 @@ func isASCIIPinyin(s string) bool {
 	return true
 }
 
-func (d *Dictionary) loadPinyin(path string) {
+func (d *Dictionary) loadPinyinExtra(path string) {
 	f, err := os.Open(path)
 	if err != nil {
 		return
@@ -748,61 +757,14 @@ func (d *Dictionary) loadPinyin(path string) {
 	defer f.Close()
 
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
-		line := strings.TrimSpace(strings.TrimPrefix(sc.Text(), "\ufeff"))
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		var cols []string
-		if strings.Contains(line, "\t") {
-			for _, c := range strings.Split(line, "\t") {
-				c = strings.TrimSpace(c)
-				if c != "" {
-					cols = append(cols, c)
-				}
-			}
-		} else {
-			cols = strings.Fields(line)
-		}
-		if len(cols) < 2 {
-			continue
-		}
-
-		var word string
-		var sylsRaw string
-		weight := 100
-
-		if isASCIIPinyin(cols[0]) {
-			sylsRaw = strings.ReplaceAll(strings.ToLower(cols[0]), "'", " ")
-			word = cols[1]
-			if len(cols) >= 3 {
-				if w, err := strconv.Atoi(cols[2]); err == nil {
-					weight = w
-				}
-			}
-		} else {
-			word = cols[0]
-			if len(cols) >= 3 {
-				if w, err := strconv.Atoi(cols[len(cols)-1]); err == nil {
-					weight = w
-					sylsRaw = strings.ToLower(strings.Join(cols[1:len(cols)-1], " "))
-				} else {
-					sylsRaw = strings.ToLower(strings.Join(cols[1:], " "))
-				}
-			} else {
-				sylsRaw = strings.ToLower(cols[1])
-			}
-			sylsRaw = strings.ReplaceAll(sylsRaw, "'", " ")
-		}
-
-		syls := strings.Fields(sylsRaw)
-		if len(syls) == 0 {
+		word, syls, weight, ok := parsePinyinLine(sc.Text())
+		if !ok {
 			continue
 		}
 		fullKey := strings.Join(syls, "")
-		sylsStr := strings.Join(syls, "'")
-		entry := pinyinEntry{word: word, weight: weight, syllables: sylsStr}
-		d.pinyinMap[fullKey] = append(d.pinyinMap[fullKey], entry)
+		d.pinyinExtra[fullKey] = append(d.pinyinExtra[fullKey], wordEntry{word: word, weight: weight})
 
 		if len(syls) >= 2 {
 			var b1, b2 strings.Builder
@@ -817,22 +779,22 @@ func (d *Dictionary) loadPinyin(path string) {
 			}
 			k1 := b1.String()
 			k2 := b2.String()
-			d.pinyinInitialsMap[k1] = append(d.pinyinInitialsMap[k1], entry)
+			entry := initEntry{word: word, weight: weight, fullKey: fullKey}
+			d.initExtra[k1] = append(d.initExtra[k1], entry)
 			if k2 != k1 {
-				d.pinyinInitialsMap[k2] = append(d.pinyinInitialsMap[k2], entry)
+				d.initExtra[k2] = append(d.initExtra[k2], entry)
 			}
 		}
 
-		runes := []rune(word)
-		if len(runes) == 1 {
-			if _, exists := d.charToPinyin[word]; !exists {
-				d.charToPinyin[word] = syls[0]
+		if utf8.RuneCountInString(word) == 1 {
+			if _, exists := d.charToPinyinExtra[word]; !exists {
+				d.charToPinyinExtra[word] = syls[0]
 			}
 		}
 	}
 }
 
-func (d *Dictionary) loadEnglish(path string) {
+func (d *Dictionary) loadEnglishExtra(path string) {
 	f, err := os.Open(path)
 	if err != nil {
 		return
@@ -840,27 +802,277 @@ func (d *Dictionary) loadEnglish(path string) {
 	defer f.Close()
 
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
-		line := strings.TrimSpace(strings.TrimPrefix(sc.Text(), "\ufeff"))
-		if line == "" || strings.HasPrefix(line, "#") {
+		word, weight, ok := parseEnglishLine(sc.Text())
+		if !ok {
 			continue
 		}
-		parts := strings.Fields(line)
-		word := parts[0]
-		weight := 100
-		if len(parts) >= 2 {
-			if w, err := strconv.Atoi(parts[1]); err == nil {
-				weight = w
+		d.englishExtra = append(d.englishExtra, wordEntry{word: word, weight: weight})
+	}
+}
+
+// ---------- 只读 mmap + 个人扩充 overlay 统一访问器 ----------
+
+func (d *Dictionary) lookupWordToWubiLocked(word string) (string, bool) {
+	best, ok := d.wordToWubiExtra[word]
+	if d.base != nil {
+		if b, bok := d.base.lookupWordToWubi(word); bok {
+			if !ok || len(b) < len(best) {
+				return b, true
 			}
 		}
-		low := strings.ToLower(word)
-		maxPref := len(low)
-		if maxPref > 4 {
-			maxPref = 4
+	}
+	return best, ok
+}
+
+func (d *Dictionary) lookupCharToPinyinLocked(ch string) (string, bool) {
+	if d.base != nil {
+		if py, ok := d.base.lookupCharToPinyin(ch); ok {
+			return py, true
 		}
-		for plen := 1; plen <= maxPref; plen++ {
-			pref := low[:plen]
-			d.englishPrefixMap[pref] = append(d.englishPrefixMap[pref], wordEntry{word: word, weight: weight})
+	}
+	py, ok := d.charToPinyinExtra[ch]
+	return py, ok
+}
+
+func (d *Dictionary) forEachWubiLocked(code string, fn func(word string, weight int) bool) {
+	extra := d.wubiExtra[code]
+	if len(extra) == 0 {
+		if d.base != nil {
+			d.base.forEachWubi(code, fn)
+		}
+		return
+	}
+	if d.base == nil {
+		for _, e := range extra {
+			if !fn(e.word, e.weight) {
+				return
+			}
+		}
+		return
+	}
+	var merged []wordEntry
+	d.base.forEachWubi(code, func(word string, weight int) bool {
+		merged = append(merged, wordEntry{word: word, weight: weight})
+		return true
+	})
+	if len(merged) == 0 {
+		for _, e := range extra {
+			if !fn(e.word, e.weight) {
+				return
+			}
+		}
+		return
+	}
+	merged = append(merged, extra...)
+	for _, e := range dedupSortWordSlice(merged) {
+		if !fn(e.word, e.weight) {
+			return
+		}
+	}
+}
+
+func (d *Dictionary) forEachWubiPrefixLocked(prefix string, fn func(k string) bool) {
+	if d.base != nil && d.base.wubiKeyCount > 0 {
+		idx := d.base.lowerBoundKey(d.base.wubiKeyCount, d.base.wubiKeyOff, prefix)
+		for i := idx; i < int(d.base.wubiKeyCount); i++ {
+			sOff, sLen := d.base.keyAt(d.base.wubiKeyOff, i)
+			if !d.base.poolHasPrefix(sOff, sLen, prefix) {
+				break
+			}
+			k := d.base.poolString(sOff, sLen)
+			if !fn(k) {
+				return
+			}
+		}
+	}
+	if len(d.wubiExtraKeys) > 0 {
+		idx := sort.SearchStrings(d.wubiExtraKeys, prefix)
+		for i := idx; i < len(d.wubiExtraKeys); i++ {
+			k := d.wubiExtraKeys[i]
+			if !strings.HasPrefix(k, prefix) {
+				break
+			}
+			if d.base != nil {
+				if _, _, ok := d.base.findKeyBucket(d.base.wubiKeyCount, d.base.wubiKeyOff, k); ok {
+					continue
+				}
+			}
+			if !fn(k) {
+				return
+			}
+		}
+	}
+}
+
+func (d *Dictionary) forEachWubiAllKeysLocked(fn func(k string) bool) {
+	if d.base != nil {
+		for i := 0; i < int(d.base.wubiKeyCount); i++ {
+			sOff, sLen := d.base.keyAt(d.base.wubiKeyOff, i)
+			if !fn(d.base.poolString(sOff, sLen)) {
+				return
+			}
+		}
+	}
+	for _, k := range d.wubiExtraKeys {
+		if d.base != nil {
+			if _, _, ok := d.base.findKeyBucket(d.base.wubiKeyCount, d.base.wubiKeyOff, k); ok {
+				continue
+			}
+		}
+		if !fn(k) {
+			return
+		}
+	}
+}
+
+func (d *Dictionary) forEachPinyinLocked(key string, maxScan int, fn func(word string, weight int) bool) {
+	extra := d.pinyinExtra[key]
+	if len(extra) == 0 {
+		if d.base != nil {
+			d.base.forEachPinyin(key, maxScan, fn)
+		}
+		return
+	}
+	if d.base == nil {
+		limit := len(extra)
+		if maxScan > 0 && limit > maxScan {
+			limit = maxScan
+		}
+		for _, e := range extra[:limit] {
+			if !fn(e.word, e.weight) {
+				return
+			}
+		}
+		return
+	}
+	var merged []wordEntry
+	d.base.forEachPinyin(key, 0, func(word string, weight int) bool {
+		merged = append(merged, wordEntry{word: word, weight: weight})
+		return true
+	})
+	if len(merged) == 0 {
+		limit := len(extra)
+		if maxScan > 0 && limit > maxScan {
+			limit = maxScan
+		}
+		for _, e := range extra[:limit] {
+			if !fn(e.word, e.weight) {
+				return
+			}
+		}
+		return
+	}
+	merged = append(merged, extra...)
+	sorted := dedupSortWordSlice(merged)
+	if maxScan > 0 && len(sorted) > maxScan {
+		sorted = sorted[:maxScan]
+	}
+	for _, e := range sorted {
+		if !fn(e.word, e.weight) {
+			return
+		}
+	}
+}
+
+func (d *Dictionary) forEachPinyinPrefixLocked(prefix string, fn func(k string) bool) {
+	if d.base != nil && d.base.pyKeyCount > 0 {
+		idx := d.base.lowerBoundKey(d.base.pyKeyCount, d.base.pyKeyOff, prefix)
+		for i := idx; i < int(d.base.pyKeyCount); i++ {
+			sOff, sLen := d.base.keyAt(d.base.pyKeyOff, i)
+			if !d.base.poolHasPrefix(sOff, sLen, prefix) {
+				break
+			}
+			if !fn(d.base.poolString(sOff, sLen)) {
+				return
+			}
+		}
+	}
+	if len(d.pinyinExtraKeys) > 0 {
+		idx := sort.SearchStrings(d.pinyinExtraKeys, prefix)
+		for i := idx; i < len(d.pinyinExtraKeys); i++ {
+			k := d.pinyinExtraKeys[i]
+			if !strings.HasPrefix(k, prefix) {
+				break
+			}
+			if d.base != nil {
+				if _, _, ok := d.base.findKeyBucket(d.base.pyKeyCount, d.base.pyKeyOff, k); ok {
+					continue
+				}
+			}
+			if !fn(k) {
+				return
+			}
+		}
+	}
+}
+
+func (d *Dictionary) forEachInitialsLocked(key string, maxScan int, fn func(word string, weight int, fullKey string) bool) {
+	extra := d.initExtra[key]
+	if len(extra) == 0 {
+		if d.base != nil {
+			d.base.forEachInitials(key, maxScan, fn)
+		}
+		return
+	}
+	if d.base == nil {
+		limit := len(extra)
+		if maxScan > 0 && limit > maxScan {
+			limit = maxScan
+		}
+		for _, e := range extra[:limit] {
+			if !fn(e.word, e.weight, e.fullKey) {
+				return
+			}
+		}
+		return
+	}
+	var merged []initEntry
+	d.base.forEachInitials(key, maxDesktopInitialsEntries, func(word string, weight int, fullKey string) bool {
+		merged = append(merged, initEntry{word: word, weight: weight, fullKey: fullKey})
+		return true
+	})
+	if len(merged) == 0 {
+		limit := len(extra)
+		if maxScan > 0 && limit > maxScan {
+			limit = maxScan
+		}
+		for _, e := range extra[:limit] {
+			if !fn(e.word, e.weight, e.fullKey) {
+				return
+			}
+		}
+		return
+	}
+	merged = append(merged, extra...)
+	limit := maxScan
+	if limit <= 0 || limit > maxDesktopInitialsEntries {
+		limit = maxDesktopInitialsEntries
+	}
+	for _, e := range dedupSortInitSlice(merged, limit) {
+		if !fn(e.word, e.weight, e.fullKey) {
+			return
+		}
+	}
+}
+
+func (d *Dictionary) forEachEnglishPrefixLocked(low string, fn func(word string, weight int) bool) {
+	if d.base != nil {
+		d.base.forEachEnglishPrefix(low, fn)
+	}
+	if len(d.englishExtra) > 0 {
+		lo := sort.Search(len(d.englishExtra), func(i int) bool {
+			return strings.ToLower(d.englishExtra[i].word) >= low
+		})
+		for i := lo; i < len(d.englishExtra); i++ {
+			e := d.englishExtra[i]
+			if !strings.HasPrefix(strings.ToLower(e.word), low) {
+				break
+			}
+			if !fn(e.word, e.weight) {
+				return
+			}
 		}
 	}
 }
@@ -1021,45 +1233,47 @@ func (d *Dictionary) AddUserWord(source, code, word string, weight int) {
 	switch source {
 	case "wubi":
 		exists := false
-		for i, e := range d.wubiMap[codeLow] {
+		for i, e := range d.wubiExtra[codeLow] {
 			if e.word == word {
 				if weight > e.weight {
-					d.wubiMap[codeLow][i].weight = weight
+					d.wubiExtra[codeLow][i].weight = weight
 				}
 				exists = true
 				break
 			}
 		}
 		if !exists {
-			d.wubiMap[codeLow] = append([]wordEntry{{word: word, weight: weight}}, d.wubiMap[codeLow]...)
+			d.wubiExtra[codeLow] = append([]wordEntry{{word: word, weight: weight}}, d.wubiExtra[codeLow]...)
 		}
-		d.wordToWubi[word] = codeLow
-		idx := sort.SearchStrings(d.wubiKeys, codeLow)
-		if idx >= len(d.wubiKeys) || d.wubiKeys[idx] != codeLow {
-			d.wubiKeys = append(d.wubiKeys, "")
-			copy(d.wubiKeys[idx+1:], d.wubiKeys[idx:])
-			d.wubiKeys[idx] = codeLow
+		d.wubiExtra[codeLow] = dedupSortWordSlice(d.wubiExtra[codeLow])
+		d.wordToWubiExtra[word] = codeLow
+		idx := sort.SearchStrings(d.wubiExtraKeys, codeLow)
+		if idx >= len(d.wubiExtraKeys) || d.wubiExtraKeys[idx] != codeLow {
+			d.wubiExtraKeys = append(d.wubiExtraKeys, "")
+			copy(d.wubiExtraKeys[idx+1:], d.wubiExtraKeys[idx:])
+			d.wubiExtraKeys[idx] = codeLow
 		}
 	case "pinyin":
 		fullKey := strings.ReplaceAll(strings.ReplaceAll(codeLow, " ", ""), "'", "")
 		exists := false
-		for i, e := range d.pinyinMap[fullKey] {
+		for i, e := range d.pinyinExtra[fullKey] {
 			if e.word == word {
 				if weight > e.weight {
-					d.pinyinMap[fullKey][i].weight = weight
+					d.pinyinExtra[fullKey][i].weight = weight
 				}
 				exists = true
 				break
 			}
 		}
 		if !exists {
-			d.pinyinMap[fullKey] = append([]pinyinEntry{{word: word, weight: weight, syllables: codeLow}}, d.pinyinMap[fullKey]...)
+			d.pinyinExtra[fullKey] = append([]wordEntry{{word: word, weight: weight}}, d.pinyinExtra[fullKey]...)
 		}
-		idx := sort.SearchStrings(d.pinyinKeys, fullKey)
-		if idx >= len(d.pinyinKeys) || d.pinyinKeys[idx] != fullKey {
-			d.pinyinKeys = append(d.pinyinKeys, "")
-			copy(d.pinyinKeys[idx+1:], d.pinyinKeys[idx:])
-			d.pinyinKeys[idx] = fullKey
+		d.pinyinExtra[fullKey] = dedupSortWordSlice(d.pinyinExtra[fullKey])
+		idx := sort.SearchStrings(d.pinyinExtraKeys, fullKey)
+		if idx >= len(d.pinyinExtraKeys) || d.pinyinExtraKeys[idx] != fullKey {
+			d.pinyinExtraKeys = append(d.pinyinExtraKeys, "")
+			copy(d.pinyinExtraKeys[idx+1:], d.pinyinExtraKeys[idx:])
+			d.pinyinExtraKeys[idx] = fullKey
 		}
 		codeLow = fullKey
 	}
@@ -1077,14 +1291,14 @@ func (d *Dictionary) AddUserWord(source, code, word string, weight int) {
 }
 
 func (d *Dictionary) getWubiHintLocked(text string) string {
-	if code, ok := d.wordToWubi[text]; ok {
+	if code, ok := d.lookupWordToWubiLocked(text); ok {
 		return "五:" + code
 	}
 	runes := []rune(text)
 	if len(runes) >= 2 && len(runes) <= 4 {
 		codes := make([]string, len(runes))
 		for i, r := range runes {
-			c, ok := d.wordToWubi[string(r)]
+			c, ok := d.lookupWordToWubiLocked(string(r))
 			if !ok || c == "" {
 				return ""
 			}
@@ -1111,7 +1325,7 @@ func (d *Dictionary) getWubiHintLocked(text string) string {
 func (d *Dictionary) getPinyinHintLocked(text string) string {
 	runes := []rune(text)
 	if len(runes) == 1 {
-		if py, ok := d.charToPinyin[text]; ok {
+		if py, ok := d.lookupCharToPinyinLocked(text); ok {
 			return "拼:" + py
 		}
 		return ""
@@ -1119,7 +1333,7 @@ func (d *Dictionary) getPinyinHintLocked(text string) string {
 	if len(runes) >= 2 && len(runes) <= 4 {
 		pys := make([]string, len(runes))
 		for i, r := range runes {
-			py, ok := d.charToPinyin[string(r)]
+			py, ok := d.lookupCharToPinyinLocked(string(r))
 			if !ok || py == "" {
 				return ""
 			}
@@ -1147,16 +1361,17 @@ func (d *Dictionary) QueryWubi(code string, showHint bool, limit int) []Candidat
 	userBucket := d.userFreq["wubi"][code]
 
 	if !strings.Contains(code, "z") {
-		for _, e := range d.wubiMap[code] {
-			score := float64(e.weight+userBucket[e.word]) + 1000.0
+		d.forEachWubiLocked(code, func(word string, weight int) bool {
+			score := float64(weight+userBucket[word]) + 1000.0
 			hint := ""
 			if showHint {
-				hint = d.getPinyinHintLocked(e.word)
+				hint = d.getPinyinHintLocked(word)
 			}
-			if prev, ok := res[e.word]; !ok || score > prev.Score {
-				res[e.word] = Candidate{Text: e.word, Code: code, Source: "wubi", Score: score, Hint: hint}
+			if prev, ok := res[word]; !ok || score > prev.Score {
+				res[word] = Candidate{Text: word, Code: code, Source: "wubi", Score: score, Hint: hint}
 			}
-		}
+			return true
+		})
 		for word, bonus := range userBucket {
 			if _, ok := res[word]; !ok {
 				hint := ""
@@ -1167,41 +1382,42 @@ func (d *Dictionary) QueryWubi(code string, showHint bool, limit int) []Candidat
 			}
 		}
 		if len(res) < 5 && (len(code) == 2 || len(code) == 3) {
-			idx := sort.SearchStrings(d.wubiKeys, code)
-			for i := idx; i < len(d.wubiKeys) && len(res) < limit; i++ {
-				k := d.wubiKeys[i]
-				if !strings.HasPrefix(k, code) {
-					break
+			d.forEachWubiPrefixLocked(code, func(k string) bool {
+				if len(res) >= limit {
+					return false
 				}
 				if k == code {
-					continue
+					return true
 				}
-				entries := d.wubiMap[k]
-				maxAdd := len(entries)
-				if maxAdd > 3 {
-					maxAdd = 3
-				}
-				for _, e := range entries[:maxAdd] {
-					if _, ok := res[e.word]; !ok {
-						bonus := d.userFreq["wubi"][k][e.word]
+				kBucket := d.userFreq["wubi"][k]
+				added := 0
+				d.forEachWubiLocked(k, func(word string, weight int) bool {
+					if added >= 3 {
+						return false
+					}
+					added++
+					if _, ok := res[word]; !ok {
+						bonus := kBucket[word]
 						if k != code {
-							bonus += userBucket[e.word]
+							bonus += userBucket[word]
 						}
-						res[e.word] = Candidate{
-							Text:   e.word,
+						res[word] = Candidate{
+							Text:   word,
 							Code:   k,
 							Source: "wubi",
-							Score:  float64(e.weight)*0.35 + float64(bonus),
+							Score:  float64(weight)*0.35 + float64(bonus),
 							Hint:   "~" + k[len(code):],
 						}
 					}
-				}
-			}
+					return true
+				})
+				return true
+			})
 		}
 	} else {
-		for _, k := range d.wubiKeys {
+		d.forEachWubiAllKeysLocked(func(k string) bool {
 			if len(k) != len(code) {
-				continue
+				return true
 			}
 			matched := true
 			for i := 0; i < len(code); i++ {
@@ -1211,29 +1427,29 @@ func (d *Dictionary) QueryWubi(code string, showHint bool, limit int) []Candidat
 				}
 			}
 			if !matched {
-				continue
+				return true
 			}
-			entries := d.wubiMap[k]
-			maxAdd := len(entries)
-			if maxAdd > 3 {
-				maxAdd = 3
-			}
-			for _, e := range entries[:maxAdd] {
-				if _, ok := res[e.word]; !ok {
-					bonus := d.userFreq["wubi"][k][e.word]
-					res[e.word] = Candidate{
-						Text:   e.word,
+			kBucket := d.userFreq["wubi"][k]
+			added := 0
+			d.forEachWubiLocked(k, func(word string, weight int) bool {
+				if added >= 3 {
+					return false
+				}
+				added++
+				if _, ok := res[word]; !ok {
+					bonus := kBucket[word]
+					res[word] = Candidate{
+						Text:   word,
 						Code:   k,
 						Source: "wubi",
-						Score:  float64(e.weight)*0.8 + float64(bonus),
+						Score:  float64(weight)*0.8 + float64(bonus),
 						Hint:   "五:" + k,
 					}
 				}
-			}
-			if len(res) >= limit {
-				break
-			}
-		}
+				return true
+			})
+			return len(res) < limit
+		})
 	}
 
 	out := make([]Candidate, 0, len(res))
@@ -1323,7 +1539,8 @@ func (d *Dictionary) wordToInitialsLocked(word string) string {
 	}
 	var sb strings.Builder
 	for _, r := range runes {
-		py := strings.ToLower(strings.TrimSpace(d.charToPinyin[string(r)]))
+		pyRaw, _ := d.lookupCharToPinyinLocked(string(r))
+		py := strings.ToLower(strings.TrimSpace(pyRaw))
 		if py == "" || py[0] < 'a' || py[0] > 'z' {
 			return ""
 		}
@@ -1392,22 +1609,21 @@ func (d *Dictionary) topTrailingPrefixesLocked(subSyls []string, prevWords map[s
 		if allInit {
 			initKey := strings.Join(subSyls, "")
 			for _, iv := range fuzzy.ExpandInitials(initKey, fuzzyEnabled, fuzzyRules, 4) {
-				entries := d.pinyinInitialsMap[iv.FullKey]
-				maxScan := len(entries)
-				if maxScan > 24 {
-					maxScan = 24
-				}
 				jpBucket := d.userFreq["pinyin"][iv.FullKey]
-				for idx, e := range entries[:maxScan] {
-					if idx >= 12 && !hasBigramTarget(e.word) {
-						continue
+				idx := 0
+				d.forEachInitialsLocked(iv.FullKey, 24, func(word string, weight int, _ string) bool {
+					curIdx := idx
+					idx++
+					if curIdx >= 12 && !hasBigramTarget(word) {
+						return true
 					}
-					if utf8.RuneCountInString(e.word) != len(subSyls) {
-						continue
+					if utf8.RuneCountInString(word) != len(subSyls) {
+						return true
 					}
-					sc := (float64(e.weight) + float64(jpBucket[e.word])) * iv.Weight * 0.80
-					addCandidate(e.word, sc)
-				}
+					sc := (float64(weight) + float64(jpBucket[word])) * iv.Weight * 0.80
+					addCandidate(word, sc)
+					return true
+				})
 			}
 			if len(bestByWord) > 0 {
 				return sortAndTakeTopWordScores(bestByWord, prevWords, d, maxK)
@@ -1440,29 +1656,25 @@ func (d *Dictionary) topTrailingPrefixesLocked(subSyls []string, prevWords map[s
 		for _, pv := range pvs {
 			for _, s2 := range s2List {
 				fullK := pv.key + s2
-				entries := d.pinyinMap[fullK]
-				if len(entries) == 0 {
-					continue
-				}
-				maxScan := len(entries)
-				if maxScan > 24 {
-					maxScan = 24
-				}
 				uBucket := d.userFreq["pinyin"][fullK]
 				scale := 0.85
 				if pv.weight < 0.99 {
 					scale = 0.75
 				}
-				for idx, e := range entries[:maxScan] {
-					if idx >= 3 && !hasBigramTarget(e.word) {
-						continue
+				idx := 0
+				d.forEachPinyinLocked(fullK, 24, func(word string, weight int) bool {
+					curIdx := idx
+					idx++
+					if curIdx >= 3 && !hasBigramTarget(word) {
+						return true
 					}
-					if utf8.RuneCountInString(e.word) != 2 {
-						continue
+					if utf8.RuneCountInString(word) != 2 {
+						return true
 					}
-					sc := (float64(e.weight) + float64(uBucket[e.word])) * pv.weight * scale
-					addCandidate(e.word, sc)
-				}
+					sc := (float64(weight) + float64(uBucket[word])) * pv.weight * scale
+					addCandidate(word, sc)
+					return true
+				})
 			}
 		}
 		return sortAndTakeTopWordScores(bestByWord, prevWords, d, maxK)
@@ -1474,25 +1686,21 @@ func (d *Dictionary) topTrailingPrefixesLocked(subSyls []string, prevWords map[s
 	}
 	sList := fuzzy.SyllablesByPrefix[subSyls[0]]
 	for _, k := range sList {
-		entries := d.pinyinMap[k]
-		if len(entries) == 0 {
-			continue
-		}
-		maxScan := len(entries)
-		if maxScan > 16 {
-			maxScan = 16
-		}
 		uBucket := d.userFreq["pinyin"][k]
-		for idx, e := range entries[:maxScan] {
-			if idx >= 2 && !hasBigramTarget(e.word) {
-				continue
+		idx := 0
+		d.forEachPinyinLocked(k, 16, func(word string, weight int) bool {
+			curIdx := idx
+			idx++
+			if curIdx >= 2 && !hasBigramTarget(word) {
+				return true
 			}
-			if utf8.RuneCountInString(e.word) != 1 {
-				continue
+			if utf8.RuneCountInString(word) != 1 {
+				return true
 			}
-			sc := (float64(e.weight) + float64(uBucket[e.word])) * 0.75
-			addCandidate(e.word, sc)
-		}
+			sc := (float64(weight) + float64(uBucket[word])) * 0.75
+			addCandidate(word, sc)
+			return true
+		})
 	}
 	return sortAndTakeTopWordScores(bestByWord, prevWords, d, maxK)
 }
@@ -1614,35 +1822,28 @@ func (d *Dictionary) composeSentencesLocked(syls []string, fuzzyEnabled bool, fu
 					subVars = fuzzy.ExpandQuery(strings.Join(subSyls, "'"), fuzzyEnabled, fuzzyRules, 8)
 				}
 				for _, sv := range subVars {
-					entries := d.pinyinMap[sv.FullKey]
-					if len(entries) == 0 {
-						continue
-					}
 					userBucket := d.userFreq["pinyin"][sv.FullKey]
-					maxScan := len(entries)
-					if maxScan > 24 {
-						maxScan = 24
-					}
 					picked := 0
-					for _, e := range entries[:maxScan] {
-						if utf8.RuneCountInString(e.word) != span {
-							continue
+					d.forEachPinyinLocked(sv.FullKey, 24, func(word string, weight int) bool {
+						if utf8.RuneCountInString(word) != span {
+							return true
 						}
-						isUserHit := userBucket[e.word] > 0
-						isBigramHit := d.maxPrevBigramBonusLocked(prevWords, e.word) > 0
+						isUserHit := userBucket[word] > 0
+						isBigramHit := d.maxPrevBigramBonusLocked(prevWords, word) > 0
 						if picked >= 4 && !isUserHit && !isBigramHit {
-							continue
+							return true
 						}
 						if picked < 4 {
 							picked++
 						}
 						// 跨度奖励不参与模糊权重衰减：否则整句 DP 会偏向「全精确低声调字拼凑」，
 						// 而不是「我是 / 南方」这类高频模糊词，导致 wosilanfangren 拼不出「我是南方人」。
-						sc := float64(e.weight+userBucket[e.word])*sv.Weight + spanBonus
-						if prev, ok := exactByWord[e.word]; !ok || sc > prev {
-							exactByWord[e.word] = sc
+						sc := float64(weight+userBucket[word])*sv.Weight + spanBonus
+						if prev, ok := exactByWord[word]; !ok || sc > prev {
+							exactByWord[word] = sc
 						}
-					}
+						return true
+					})
 				}
 			}
 
@@ -1782,9 +1983,9 @@ func (d *Dictionary) QueryPinyin(rawCode string, fuzzyEnabled bool, fuzzyRules m
 	for _, v := range variants {
 		userBucket := d.userFreq["pinyin"][v.FullKey]
 		isFuzzy := v.Weight < 0.99
-		for _, e := range d.pinyinMap[v.FullKey] {
-			bonus := userBucket[e.word]
-			runeLen := len([]rune(e.word))
+		d.forEachPinyinLocked(v.FullKey, 0, func(word string, weight int) bool {
+			bonus := userBucket[word]
+			runeLen := len([]rune(word))
 			lenBonus := 0.0
 			if runeLen >= 2 {
 				lenBonus = 250.0 * float64(runeLen-1)
@@ -1792,26 +1993,27 @@ func (d *Dictionary) QueryPinyin(rawCode string, fuzzyEnabled bool, fuzzyRules m
 			// pinyinBaseBonus 与五笔 QueryWubi 的 +1000 基准对齐，保证混输模式下拼音候选可与五笔竞争；
 			// 关键点：该基准对精确与模糊变体一视同仁（不额外给精确匹配加分），
 			// 否则生僻精确字会全面压制高频模糊词（如 si 打不出「是」）。
-			score := (float64(e.weight)+float64(bonus)+lenBonus)*v.Weight + pinyinBaseBonus
-			if prev, ok := res[e.word]; !ok || score > prev.Score {
+			score := (float64(weight)+float64(bonus)+lenBonus)*v.Weight + pinyinBaseBonus
+			if prev, ok := res[word]; !ok || score > prev.Score {
 				hint := ""
 				if showHint {
-					hint = d.getWubiHintLocked(e.word)
+					hint = d.getWubiHintLocked(word)
 				}
 				if isFuzzy && hint != "" {
 					hint = "模糊|" + hint
 				} else if isFuzzy {
 					hint = "模糊:" + v.FullKey
 				}
-				res[e.word] = Candidate{
-					Text:   e.word,
+				res[word] = Candidate{
+					Text:   word,
 					Code:   v.FullKey,
 					Source: "pinyin",
 					Score:  score,
 					Hint:   hint,
 				}
 			}
-		}
+			return true
+		})
 
 		for word, bonus := range userBucket {
 			score := (1200.0 + float64(bonus)) * v.Weight
@@ -1929,56 +2131,47 @@ func (d *Dictionary) QueryPinyin(rawCode string, fuzzyEnabled bool, fuzzyRules m
 			if iv.Weight >= 0.99 {
 				maxAdd = 12
 			}
-			entries := d.pinyinInitialsMap[iv.FullKey]
-			if len(entries) < maxAdd {
-				maxAdd = len(entries)
-			}
 			jpBucket := d.userFreq["pinyin"][iv.FullKey]
-			for _, e := range entries[:maxAdd] {
-				bonus := jpBucket[e.word]
-				fullKey := strings.ReplaceAll(e.syllables, "'", "")
+			d.forEachInitialsLocked(iv.FullKey, maxAdd, func(word string, weight int, fullKey string) bool {
+				bonus := jpBucket[word]
 				if fullKey != "" && fullKey != iv.FullKey {
-					bonus += d.userFreq["pinyin"][fullKey][e.word]
+					bonus += d.userFreq["pinyin"][fullKey][word]
 				}
-				score := (float64(e.weight)*0.55 + float64(bonus)) * iv.Weight
-				if prev, ok := res[e.word]; !ok || score > prev.Score {
+				score := (float64(weight)*0.55 + float64(bonus)) * iv.Weight
+				if prev, ok := res[word]; !ok || score > prev.Score {
 					hint := ""
 					if showHint {
-						hint = d.getWubiHintLocked(e.word)
+						hint = d.getWubiHintLocked(word)
 					}
-					res[e.word] = Candidate{Text: e.word, Code: iv.FullKey, Source: "pinyin", Score: score, Hint: hint}
+					res[word] = Candidate{Text: word, Code: iv.FullKey, Source: "pinyin", Score: score, Hint: hint}
 				}
-			}
+				return true
+			})
 		}
 	}
 
 	if len(res) < 8 && len(cleanKey) >= 2 {
-		idx := sort.SearchStrings(d.pinyinKeys, cleanKey)
-		for i := idx; i < len(d.pinyinKeys) && len(res) < limit; i++ {
-			k := d.pinyinKeys[i]
-			if !strings.HasPrefix(k, cleanKey) {
-				break
+		d.forEachPinyinPrefixLocked(cleanKey, func(k string) bool {
+			if len(res) >= limit {
+				return false
 			}
 			if k == cleanKey {
-				continue
-			}
-			entries := d.pinyinMap[k]
-			maxAdd := len(entries)
-			if maxAdd > 3 {
-				maxAdd = 3
+				return true
 			}
 			kBucket := d.userFreq["pinyin"][k]
-			for _, e := range entries[:maxAdd] {
-				score := float64(e.weight)*0.32 + float64(kBucket[e.word])
-				if prev, ok := res[e.word]; !ok || score > prev.Score {
+			d.forEachPinyinLocked(k, 3, func(word string, weight int) bool {
+				score := float64(weight)*0.32 + float64(kBucket[word])
+				if prev, ok := res[word]; !ok || score > prev.Score {
 					hint := ""
 					if showHint {
-						hint = d.getWubiHintLocked(e.word)
+						hint = d.getWubiHintLocked(word)
 					}
-					res[e.word] = Candidate{Text: e.word, Code: k, Source: "pinyin", Score: score, Hint: hint}
+					res[word] = Candidate{Text: word, Code: k, Source: "pinyin", Score: score, Hint: hint}
 				}
-			}
-		}
+				return true
+			})
+			return true
+		})
 	}
 
 	out := make([]Candidate, 0, len(res))
@@ -2006,11 +2199,6 @@ func (d *Dictionary) QueryEnglish(prefix string, limit int) []Candidate {
 		limit = 10
 	}
 	low := strings.ToLower(prefix)
-	bucketLen := len(low)
-	if bucketLen > 4 {
-		bucketLen = 4
-	}
-	bucketKey := low[:bucketLen]
 
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -2021,26 +2209,27 @@ func (d *Dictionary) QueryEnglish(prefix string, limit int) []Candidate {
 	firstUpper := unicode.IsUpper(rune(prefix[0]))
 	userBucket := d.userFreq["english"][low]
 
-	for _, e := range d.englishPrefixMap[bucketKey] {
-		if strings.HasPrefix(strings.ToLower(e.word), low) && !seen[e.word] {
-			seen[e.word] = true
-			display := e.word
+	d.forEachEnglishPrefixLocked(low, func(word string, weight int) bool {
+		if !seen[word] {
+			seen[word] = true
+			display := word
 			if allUpper {
-				display = strings.ToUpper(e.word)
-			} else if firstUpper && len(e.word) > 0 {
-				display = strings.ToUpper(e.word[:1]) + e.word[1:]
+				display = strings.ToUpper(word)
+			} else if firstUpper && len(word) > 0 {
+				display = strings.ToUpper(word[:1]) + word[1:]
 			}
-			bonus := userBucket[e.word]
+			bonus := userBucket[word]
 			if b := userBucket[display]; b > bonus {
 				bonus = b
 			}
-			score := float64(e.weight + bonus)
-			if strings.ToLower(e.word) == low {
+			score := float64(weight + bonus)
+			if strings.ToLower(word) == low {
 				score += 500.0
 			}
 			out = append(out, Candidate{Text: display, Code: low, Source: "english", Score: score, Hint: "En"})
 		}
-	}
+		return true
+	})
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Score != out[j].Score {
 			return out[i].Score > out[j].Score

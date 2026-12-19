@@ -44,13 +44,69 @@ type keyBucket struct {
 type stringPool struct {
 	buf    []byte
 	offset map[string]uint32
+	seen   map[string]struct{}
+	list   []string
 }
 
 func newStringPool() *stringPool {
 	return &stringPool{
 		buf:    make([]byte, 0, 1024*1024),
 		offset: make(map[string]uint32, 160000),
+		seen:   make(map[string]struct{}, 160000),
+		list:   make([]string, 0, 160000),
 	}
+}
+
+func (sp *stringPool) collect(s string) {
+	if _, ok := sp.seen[s]; ok {
+		return
+	}
+	sp.seen[s] = struct{}{}
+	sp.list = append(sp.list, s)
+}
+
+func compareReverseBytes(a, b string) int {
+	ia, ib := len(a)-1, len(b)-1
+	for ia >= 0 && ib >= 0 {
+		if a[ia] != b[ib] {
+			if a[ia] < b[ib] {
+				return -1
+			}
+			return 1
+		}
+		ia--
+		ib--
+	}
+	switch {
+	case ia < ib:
+		return -1
+	case ia > ib:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// pack 按字节后缀共享压缩字符串池（100% 兼容 QDCT v1 格式，零读取端改动）。
+func (sp *stringPool) pack() {
+	sp.seen = nil
+	sort.Slice(sp.list, func(i, j int) bool {
+		return compareReverseBytes(sp.list[i], sp.list[j]) > 0
+	})
+	var prev string
+	var prevOff uint32
+	for _, s := range sp.list {
+		if len(prev) >= len(s) && strings.HasSuffix(prev, s) {
+			sp.offset[s] = prevOff + uint32(len(prev)-len(s))
+			continue
+		}
+		off := uint32(len(sp.buf))
+		sp.buf = append(sp.buf, s...)
+		sp.offset[s] = off
+		prev = s
+		prevOff = off
+	}
+	sp.list = nil
 }
 
 func (sp *stringPool) intern(s string) (uint32, uint16) {
@@ -343,6 +399,22 @@ func loadEmojiPinyin(path string) (map[string][]rawEntry, error) {
 
 func writeQDict(outPath string, pyBuckets, initBuckets, t9Buckets, emojiBuckets []keyBucket, enEntries []rawEntry) error {
 	sp := newStringPool()
+	collectBuckets := func(buckets []keyBucket) {
+		for _, b := range buckets {
+			sp.collect(b.key)
+			for _, e := range b.entries {
+				sp.collect(e.word)
+			}
+		}
+	}
+	collectBuckets(pyBuckets)
+	collectBuckets(initBuckets)
+	collectBuckets(t9Buckets)
+	collectBuckets(emojiBuckets)
+	for _, e := range enEntries {
+		sp.collect(e.word)
+	}
+	sp.pack()
 
 	type keyRec struct {
 		strOff     uint32

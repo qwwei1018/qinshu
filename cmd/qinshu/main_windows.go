@@ -20,15 +20,15 @@ func main() {
 	tsfMode := flag.Bool("tsf", false, "以 Win11 原生 TSF COM 后端轻量服务模式运行（通过命名管道服务 QinShuTSF.dll）")
 	flag.Parse()
 
-	// 低资源占用优化：适配十万级内置五笔86与拼音大词库，避免在 64MB 边界频繁触发 GC
+	// 低资源占用优化：内置大词库已走只读 mmap，Go 堆仅存个人词频与运行时状态
 	debug.SetGCPercent(60)
-	debug.SetMemoryLimit(160 << 20)
+	debug.SetMemoryLimit(64 << 20)
 
 	baseDir := config.BaseDir()
 	userDataDir := config.UserDataDir(baseDir)
 	cfg := config.Load(baseDir)
 	dictionary := dict.NewWithUserDir(filepath.Join(baseDir, "data"), userDataDir)
-	defer dictionary.FlushUserDict()
+	defer dictionary.Close()
 
 	// 启动局域网被动增量同步服务（不轮询、不主动广播，空闲 0% CPU 休眠等待手机端每日一次请求）
 	if lanSrv, err := lansync.Start(cfg, dictionary, userDataDir); err == nil && lanSrv != nil {
