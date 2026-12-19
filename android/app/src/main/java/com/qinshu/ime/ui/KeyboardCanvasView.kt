@@ -71,6 +71,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private var t9Syllables: List<String> = emptyList()
     private var heightPercent: Int = 100
     private var oneHandedMode: OneHandedMode = OneHandedMode.OFF
+    private var useHalfWidthNumPunct: Boolean = false
 
     private val shiftLongPressRunnable = Runnable {
         if (pressedKey?.action == KeyAction.SHIFT && lang == LanguageMode.EN) {
@@ -126,6 +127,16 @@ class KeyboardCanvasView(context: Context) : View(context) {
         if (heightChanged) requestLayout()
         rebuildKeys()
         invalidate()
+    }
+
+    fun setUseHalfWidthNumPunct(halfWidth: Boolean) {
+        if (useHalfWidthNumPunct != halfWidth) {
+            useHalfWidthNumPunct = halfWidth
+            if (page == KeyboardPage.NUM_SYM) {
+                rebuildKeys()
+                invalidate()
+            }
+        }
     }
 
     fun setState(layoutMode: LayoutMode, languageMode: LanguageMode, pageOverride: KeyboardPage? = null) {
@@ -368,11 +379,12 @@ class KeyboardCanvasView(context: Context) : View(context) {
         val rowH = (h - gap * (rows + 1)) / rows
         val cols = 6
         val kw = (w - gap * (cols + 1)) / cols
+        val commaLbl = if (useHalfWidthNumPunct) "," else "，"
         val grid = arrayOf(
             arrayOf("(", "1", "2", "3", "+", "⌫"),
             arrayOf(")", "4", "5", "6", "-", "@"),
             arrayOf("符号", "7", "8", "9", "×", "="),
-            arrayOf("返回", "，", "0", ".", "/", "换行"),
+            arrayOf("返回", commaLbl, "0", ".", "/", "换行"),
         )
         for (r in 0 until rows) {
             val y = gap + r * (rowH + gap)

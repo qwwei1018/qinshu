@@ -14,7 +14,7 @@ import (
 
 const (
 	AppName    = "Qin书"
-	AppVersion = "2.0.17"
+	AppVersion = "2.0.18"
 
 	ModeMixed  = "mixed"  // 五笔拼音混输（参考万能五笔）
 	ModeWubi   = "wubi"   // 纯五笔86
@@ -96,27 +96,28 @@ var Themes = map[string]Theme{
 
 // Config 存储 Qin书 输入法全部可持久化设置。
 type Config struct {
-	InputMode            string          `json:"input_mode"`
-	Language             string          `json:"language"`
-	ChinesePunctuation   bool            `json:"chinese_punctuation"`
-	FuzzyEnabled         bool            `json:"fuzzy_enabled"`
-	FuzzyRules           map[string]bool `json:"fuzzy_rules"`
-	AutoCommit4thCode    bool            `json:"auto_commit_4th_code"`
-	PushCommit5thCode    bool            `json:"push_commit_5th_code"`
-	ShowReverseHint      bool            `json:"show_reverse_hint"`
-	PageSize             int             `json:"page_size"`
-	HorizontalCandidates bool            `json:"horizontal_candidates"`
-	SemicolonSelect2nd   bool            `json:"semicolon_select_2nd"`
-	DynamicFrequency     bool            `json:"dynamic_frequency"`
-	AutoLearnPhrases     bool            `json:"auto_learn_phrases"`
-	CtrlSpaceToggle      bool            `json:"ctrl_space_toggle"`
-	Theme                string          `json:"theme"`
-	StatusBarX           int             `json:"status_bar_x"`
-	StatusBarY           int             `json:"status_bar_y"`
-	HasSavedStatusPos    bool            `json:"has_saved_status_pos"`
-	LanSyncEnabled       bool            `json:"lan_sync_enabled"`
-	LanSyncPort          int             `json:"lan_sync_port"`
-	LanSyncPin           string          `json:"lan_sync_pin"`
+	InputMode              string          `json:"input_mode"`
+	Language               string          `json:"language"`
+	ChinesePunctuation     bool            `json:"chinese_punctuation"`
+	FuzzyEnabled           bool            `json:"fuzzy_enabled"`
+	FuzzyRules             map[string]bool `json:"fuzzy_rules"`
+	AutoCommit4thCode      bool            `json:"auto_commit_4th_code"`
+	PushCommit5thCode      bool            `json:"push_commit_5th_code"`
+	ShowReverseHint        bool            `json:"show_reverse_hint"`
+	PageSize               int             `json:"page_size"`
+	HorizontalCandidates   bool            `json:"horizontal_candidates"`
+	SemicolonSelect2nd     bool            `json:"semicolon_select_2nd"`
+	DynamicFrequency       bool            `json:"dynamic_frequency"`
+	AutoLearnPhrases       bool            `json:"auto_learn_phrases"`
+	CtrlSpaceToggle        bool            `json:"ctrl_space_toggle"`
+	EnglishSmartCompletion bool            `json:"english_smart_completion"`
+	Theme                  string          `json:"theme"`
+	StatusBarX             int             `json:"status_bar_x"`
+	StatusBarY             int             `json:"status_bar_y"`
+	HasSavedStatusPos      bool            `json:"has_saved_status_pos"`
+	LanSyncEnabled         bool            `json:"lan_sync_enabled"`
+	LanSyncPort            int             `json:"lan_sync_port"`
+	LanSyncPin             string          `json:"lan_sync_pin"`
 }
 
 // DefaultFuzzyRules 返回默认开启的 12 组模糊音配置。
@@ -140,24 +141,25 @@ func DefaultFuzzyRules() map[string]bool {
 // Default 返回默认配置（参考万能五笔默认体验）。
 func Default() *Config {
 	return &Config{
-		InputMode:            ModeMixed,
-		Language:             LangZh,
-		ChinesePunctuation:   true,
-		FuzzyEnabled:         true,
-		FuzzyRules:           DefaultFuzzyRules(),
-		AutoCommit4thCode:    true,
-		PushCommit5thCode:    true,
-		ShowReverseHint:      true,
-		PageSize:             5,
-		HorizontalCandidates: true,
-		SemicolonSelect2nd:   true,
-		DynamicFrequency:     true,
-		AutoLearnPhrases:     true,
-		CtrlSpaceToggle:      true,
-		Theme:                "classic_light",
-		LanSyncEnabled:       true,
-		LanSyncPort:          47891,
-		LanSyncPin:           generateDefaultPin(),
+		InputMode:              ModeMixed,
+		Language:               LangZh,
+		ChinesePunctuation:     true,
+		FuzzyEnabled:           true,
+		FuzzyRules:             DefaultFuzzyRules(),
+		AutoCommit4thCode:      true,
+		PushCommit5thCode:      true,
+		ShowReverseHint:        true,
+		PageSize:               5,
+		HorizontalCandidates:   true,
+		SemicolonSelect2nd:     true,
+		DynamicFrequency:       true,
+		AutoLearnPhrases:       true,
+		CtrlSpaceToggle:        true,
+		EnglishSmartCompletion: false,
+		Theme:                  "classic_light",
+		LanSyncEnabled:         true,
+		LanSyncPort:            47891,
+		LanSyncPin:             generateDefaultPin(),
 	}
 }
 

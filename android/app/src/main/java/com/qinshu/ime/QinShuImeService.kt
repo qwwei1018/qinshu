@@ -7,7 +7,9 @@ import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.os.Build
+import android.os.SystemClock
 import android.text.InputType
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
@@ -20,6 +22,7 @@ import com.qinshu.ime.config.OneHandedMode
 import com.qinshu.ime.config.PrefsManager
 import com.qinshu.ime.engine.Candidate
 import com.qinshu.ime.engine.CapsuleType
+import com.qinshu.ime.engine.InputFieldPolicy
 import com.qinshu.ime.engine.LanguageMode
 import com.qinshu.ime.engine.LayoutMode
 import com.qinshu.ime.engine.PinyinEngine
@@ -34,6 +37,7 @@ import com.qinshu.ime.ui.CandidateBarView
 import com.qinshu.ime.ui.ClipboardPanelView
 import com.qinshu.ime.ui.EmojiPanelView
 import com.qinshu.ime.ui.KeyboardCanvasView
+import com.qinshu.ime.ui.KeyboardPage
 import com.qinshu.ime.ui.SymbolPanelView
 
 class QinShuImeService : InputMethodService() {
@@ -56,6 +60,12 @@ class QinShuImeService : InputMethodService() {
     private var lastClipSignature: String = ""
     private val activeCapsules = ArrayList<SmartCapsule>(4)
     private var isPasswordField = false
+    private var isNumericField = false
+    private var isNoSuggestionsField = false
+    private var lastFieldPackage: String? = null
+    private var lastFieldInputType: Int = 0
+    private var lastDirectNumCommitMs: Long = 0L
+    private var lastWasNumPage: Boolean = false
 
     /** 成对符号上屏后自动把光标移入中间 */
     private val pairedSymbols = setOf(
@@ -191,6 +201,7 @@ class QinShuImeService : InputMethodService() {
                         }
                     }
                     engine.numMode = isNumPage
+                    lastWasNumPage = isNumPage
                 }
             }
         }
@@ -214,19 +225,60 @@ class QinShuImeService : InputMethodService() {
         engine.fuzzyEnabled = prefs.fuzzyEnabled
         engine.fuzzyRules = prefs.getFuzzyRules()
         engine.emojiSuggestionEnabled = prefs.emojiSuggestionEnabled
-        engine.numMode = false
+        // 宿主打断/跳格触发 restartInput 时可能未先调用 onFinishInputView，先清空旧缓冲避免串字
+        if (engine.hasBuffer()) {
+            engine.clear()
+            engine.resetPhraseContext()
+        }
         keyboardView?.hapticEnabled = prefs.hapticEnabled
         LanSyncManager.tryDailyAutoSync(applicationContext, prefs, userStore)
 
-        val variation = (info?.inputType ?: 0) and InputType.TYPE_MASK_VARIATION
-        isPasswordField = variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-            variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
-            variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+        val inputType = info?.inputType ?: 0
+        val inputClass = inputType and InputType.TYPE_MASK_CLASS
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        isNumericField = inputClass == InputType.TYPE_CLASS_NUMBER ||
+            inputClass == InputType.TYPE_CLASS_PHONE ||
+            inputClass == InputType.TYPE_CLASS_DATETIME
+        val isNumberPassword = inputClass == InputType.TYPE_CLASS_NUMBER &&
+            variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        val isTextPassword = inputClass == InputType.TYPE_CLASS_TEXT && (
+            variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+            )
+        isPasswordField = isTextPassword || isNumberPassword
+        isNoSuggestionsField = inputClass == InputType.TYPE_CLASS_TEXT &&
+            (inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0
+
+        val pkg = info?.packageName
+        val samePkgAndType = pkg != null && pkg == lastFieldPackage && inputType == lastFieldInputType
+        val elapsedMs = if (lastDirectNumCommitMs > 0L) {
+            SystemClock.uptimeMillis() - lastDirectNumCommitMs
+        } else {
+            Long.MAX_VALUE
+        }
+        val openNumPage = isNumericField || InputFieldPolicy.shouldKeepNumPageOnJump(
+            wasNumPage = lastWasNumPage,
+            restarting = restarting,
+            samePackageAndType = samePkgAndType,
+            elapsedMsSinceLastNumCommit = elapsedMs,
+            initialSelStart = info?.initialSelStart ?: -1,
+            initialSelEnd = info?.initialSelEnd ?: -1,
+        )
+        lastFieldPackage = pkg
+        lastFieldInputType = inputType
+        lastWasNumPage = openNumPage
 
         showKeyboardOnly()
         applyCurrentTheme()
         applyDisplayPrefs()
-        keyboardView?.setState(engine.layoutMode, engine.languageMode)
+        keyboardView?.setUseHalfWidthNumPunct(isNumericField || isPasswordField)
+        keyboardView?.setState(
+            engine.layoutMode,
+            engine.languageMode,
+            if (openNumPage) KeyboardPage.NUM_SYM else null,
+        )
+        engine.numMode = openNumPage
         if (!engine.hasBuffer()) {
             keyboardView?.setT9Syllables(emptyList())
         }
@@ -292,17 +344,118 @@ class QinShuImeService : InputMethodService() {
         }
     }
 
-    private fun handleCharInput(ch: Char) {
-        if (isPasswordField) {
+    /**
+     * 发送直出字符：数字与单 ASCII 字母走真实 KeyEvent（同时触发 keydown / input(isComposing=false) / keyup），
+     * 兼容各类 H5 与原生分格验证码自动跳格；其余字符走 commitText。
+     */
+    private fun commitDirectChar(ch: Char) {
+        val ic = currentInputConnection ?: return
+        when (ch) {
+            in '0'..'9' -> sendDownUpKeyEvents(KeyEvent.KEYCODE_0 + (ch - '0'))
+            in 'a'..'z' -> sendDownUpKeyEvents(KeyEvent.KEYCODE_A + (ch - 'a'))
+            in 'A'..'Z' -> {
+                val now = SystemClock.uptimeMillis()
+                val code = KeyEvent.KEYCODE_A + (ch - 'A')
+                val meta = KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
+                val flags = KeyEvent.FLAG_SOFT_KEYBOARD or KeyEvent.FLAG_KEEP_TOUCH_MODE
+                ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, flags))
+                ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, code, 0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, flags))
+            }
+            else -> ic.commitText(ch.toString(), 1)
+        }
+    }
+
+    private fun handleNumModeChar(ch: Char) {
+        if (isNumericField) {
+            if (InputFieldPolicy.isDigitChar(ch)) {
+                lastDirectNumCommitMs = SystemClock.uptimeMillis()
+                commitDirectChar(ch)
+            } else {
+                currentInputConnection?.commitText(ch.toString(), 1)
+            }
+            return
+        }
+        if (engine.hasBuffer()) {
+            if (ch.isDigit() || ch in "+-*/%=.()") {
+                val res = engine.appendChar(ch)
+                currentInputConnection?.setComposingText(res.composingDisplay.ifEmpty { engine.getBuffer() }, 1)
+                candidateBar?.showCandidates(res.candidates, res.composingDisplay)
+                keyboardView?.setT9Syllables(res.t9Syllables)
+                return
+            }
+            val top = engine.query().candidates.firstOrNull()
+            if (top != null) commitCandidate(top, 0) else commitRawBuffer()
+            engine.resetPhraseContext()
             currentInputConnection?.commitText(ch.toString(), 1)
             return
         }
-        // 数字/算式页的运算字符、智能邮箱网址模式的地址字符、以及拼音分词符交给引擎
-        val isCalcChar = engine.numMode && (ch.isDigit() || ch in "+-*/%=.()")
+        when {
+            ch == '=' || ch == '(' -> {
+                val res = engine.appendChar(ch)
+                currentInputConnection?.setComposingText(res.composingDisplay.ifEmpty { engine.getBuffer() }, 1)
+                candidateBar?.showCandidates(res.candidates, res.composingDisplay)
+            }
+            InputFieldPolicy.isCalcOperator(ch) -> handleCalcOperator(ch)
+            InputFieldPolicy.isDigitChar(ch) -> {
+                lastDirectNumCommitMs = SystemClock.uptimeMillis()
+                commitDirectChar(ch)
+            }
+            else -> currentInputConnection?.commitText(ch.toString(), 1)
+        }
+    }
+
+    /** 普通文本框里输入运算符时，若光标前是合法数值（非前导零编号/日期/电话），自动拉回算式缓冲 */
+    private fun handleCalcOperator(op: Char) {
+        val ic = currentInputConnection ?: return
+        if (isNumericField || isPasswordField) {
+            ic.commitText(op.toString(), 1)
+            return
+        }
+        if (engine.hasBuffer()) {
+            val res = engine.appendChar(op)
+            ic.setComposingText(res.composingDisplay.ifEmpty { engine.getBuffer() }, 1)
+            candidateBar?.showCandidates(res.candidates, res.composingDisplay)
+            return
+        }
+        val before = ic.getTextBeforeCursor(24, 0)?.toString().orEmpty()
+        val operand = InputFieldPolicy.extractCalcOperand(before)
+        if (operand != null) {
+            ic.deleteSurroundingText(operand.length, 0)
+            for (c in operand) engine.appendChar(c)
+            val res = engine.appendChar(op)
+            ic.setComposingText(res.composingDisplay.ifEmpty { engine.getBuffer() }, 1)
+            candidateBar?.showCandidates(res.candidates, res.composingDisplay)
+        } else {
+            ic.commitText(op.toString(), 1)
+        }
+    }
+
+    private fun handleCharInput(ch: Char) {
+        if (isPasswordField) {
+            if (InputFieldPolicy.isDigitChar(ch)) {
+                lastDirectNumCommitMs = SystemClock.uptimeMillis()
+                sendDownUpKeyEvents(KeyEvent.KEYCODE_0 + (ch - '0'))
+            } else {
+                currentInputConnection?.commitText(ch.toString(), 1)
+            }
+            return
+        }
+        if (engine.numMode) {
+            handleNumModeChar(ch)
+            return
+        }
+        // 英文模式下遇到 NO_SUGGESTIONS（如验证码/口令/车牌/关闭联想输入框）时逐字直出
+        if (engine.languageMode == LanguageMode.EN && isNoSuggestionsField && !engine.hasBuffer() && !engine.isSmartInputActive()) {
+            if (InputFieldPolicy.isDigitChar(ch) || InputFieldPolicy.isAsciiLetter(ch)) {
+                commitDirectChar(ch)
+                return
+            }
+        }
+        // 智能邮箱网址模式的地址字符、以及拼音分词符交给引擎
         val isSmartAddrChar = engine.isSmartInputActive() && (
             ch.isLetterOrDigit() || ch in ".:/@-_?=&%#~+"
             )
-        val isCalcOrSmartChar = isCalcChar ||
+        val isCalcOrSmartChar = isSmartAddrChar ||
             isSmartAddrChar ||
             (ch == '.' && engine.getBuffer().equals("www", ignoreCase = true)) ||
             (ch == ':' && engine.getBuffer().lowercase() in setOf("http", "https", "ftp")) ||
@@ -333,21 +486,19 @@ class QinShuImeService : InputMethodService() {
 
     /** 符号面板上屏：先把待选拼音词落屏，成对符号自动把光标移入中间 */
     private fun commitSymbol(symbol: String, autoClose: Boolean) {
-        // 数字/算式页：数学符号进入算式缓冲（如 200*15%），而不是当普通文本直出
-        if (engine.numMode) {
-            val calc = when (symbol) {
-                "×" -> "*"
-                "÷" -> "/"
-                "＋" -> "+"
-                "－" -> "-"
-                "＝" -> "="
-                "％" -> "%"
-                else -> symbol
-            }
-            if (calc.length == 1 && calc[0] in "+-*/%=.()") {
-                val res = engine.appendChar(calc[0])
-                currentInputConnection?.setComposingText(res.composingDisplay.ifEmpty { engine.getBuffer() }, 1)
-                candidateBar?.showCandidates(res.candidates, res.composingDisplay)
+        // 数字/算式页：普通文本框支持算式符号拉回或启动算式缓冲；数字/密码框直接上屏
+        if (engine.numMode && !isNumericField && !isPasswordField) {
+            val calc = InputFieldPolicy.normalizeCalcSymbol(symbol)
+            if (calc != null) {
+                when {
+                    InputFieldPolicy.isCalcOperator(calc) -> handleCalcOperator(calc)
+                    engine.hasBuffer() || calc == '=' || calc == '(' -> {
+                        val res = engine.appendChar(calc)
+                        currentInputConnection?.setComposingText(res.composingDisplay.ifEmpty { engine.getBuffer() }, 1)
+                        candidateBar?.showCandidates(res.candidates, res.composingDisplay)
+                    }
+                    else -> currentInputConnection?.commitText(calc.toString(), 1)
+                }
                 if (autoClose) showKeyboardOnly()
                 return
             }
@@ -377,7 +528,8 @@ class QinShuImeService : InputMethodService() {
                 refreshIdleBarIfNeeded()
             }
         } else {
-            currentInputConnection?.deleteSurroundingText(1, 0)
+            // 发送真实 KEYCODE_DEL，使分格验证码/H5 监听 Backspace 时可自动退回上一格
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
         }
     }
 

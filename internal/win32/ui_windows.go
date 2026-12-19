@@ -76,6 +76,7 @@ const (
 	cmdHorizToggle  = 1023
 	cmdAutoLearn    = 1024
 	cmdCtrlSpace    = 1025
+	cmdEnglishSmart = 1026
 	cmdThemeLight   = 1030
 	cmdThemeBlue    = 1031
 	cmdThemeDark    = 1032
@@ -795,6 +796,7 @@ func (a *App) showContextMenu(hwnd uintptr) {
 	appendMenuItem(menu, checkedFlag(cfg.HorizontalCandidates), cmdHorizToggle, "候选窗横向排列（取消则竖排）")
 	appendMenuItem(menu, checkedFlag(cfg.AutoLearnPhrases), cmdAutoLearn, "整句选词自动学习记忆")
 	appendMenuItem(menu, checkedFlag(cfg.CtrlSpaceToggle), cmdCtrlSpace, "允许 Ctrl+Space 切换中英文")
+	appendMenuItem(menu, checkedFlag(cfg.EnglishSmartCompletion), cmdEnglishSmart, "英文模式启用单词与邮箱补全（关闭则纯直通）")
 	appendMenuItem(menu, MF_SEPARATOR, 0, "")
 	appendMenuItem(menu, checkedFlag(cfg.Theme == "classic_light"), cmdThemeLight, "主题：简约白")
 	appendMenuItem(menu, checkedFlag(cfg.Theme == "wanneng_blue"), cmdThemeBlue, "主题：万能蓝")
@@ -863,6 +865,12 @@ func (a *App) handleMenuCommand(cmd int) {
 		config.SaveAsync(cfg, a.baseDir)
 	case cmd == cmdCtrlSpace:
 		cfg.CtrlSpaceToggle = !cfg.CtrlSpaceToggle
+		config.SaveAsync(cfg, a.baseDir)
+	case cmd == cmdEnglishSmart:
+		cfg.EnglishSmartCompletion = !cfg.EnglishSmartCompletion
+		if !cfg.EnglishSmartCompletion && cfg.Language == config.LangEn {
+			a.eng.Clear()
+		}
 		config.SaveAsync(cfg, a.baseDir)
 	case cmd == cmdThemeLight:
 		cfg.Theme = "classic_light"

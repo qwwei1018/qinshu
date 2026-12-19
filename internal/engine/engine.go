@@ -94,17 +94,18 @@ type Engine struct {
 	Config *config.Config
 	Dict   *dict.Dictionary
 
-	buffer            string
-	candidates        []dict.Candidate
-	page              int
-	selectedIndex     int
-	tempEnglish       bool
-	smartMode         string // "" | "email" | "url"
-	doubleQuoteOpen   bool
-	singleQuoteOpen   bool
-	lastCommittedRune rune
-	lastZhWord        string
-	lastZhTime        time.Time
+	buffer             string
+	candidates         []dict.Candidate
+	page               int
+	selectedIndex      int
+	tempEnglish        bool
+	tempEnglishLiteral bool
+	smartMode          string // "" | "email" | "url"
+	doubleQuoteOpen    bool
+	singleQuoteOpen    bool
+	lastCommittedRune  rune
+	lastZhWord         string
+	lastZhTime         time.Time
 }
 
 // New 创建 Qin书 核心引擎。
@@ -229,6 +230,7 @@ func (e *Engine) clearLocked() {
 	e.page = 0
 	e.selectedIndex = 0
 	e.tempEnglish = false
+	e.tempEnglishLiteral = false
 	e.smartMode = ""
 }
 
@@ -547,6 +549,16 @@ func (e *Engine) refreshCandidatesLocked() {
 	}
 
 	if e.tempEnglish || e.Config.Language == config.LangEn {
+		if e.tempEnglishLiteral || (e.Config.Language == config.LangEn && hasNonASCIILetter(e.buffer)) {
+			e.candidates = []dict.Candidate{{
+				Text:   e.buffer,
+				Code:   strings.ToLower(e.buffer),
+				Source: "literal",
+				Score:  9999,
+				Hint:   "原样",
+			}}
+			return
+		}
 		var combined []dict.Candidate
 		seen := make(map[string]bool)
 		addUnique := func(list []dict.Candidate) {
@@ -748,6 +760,9 @@ func (e *Engine) HandleKey(keyName string, ch rune, ctrl, alt, shift bool) Actio
 			e.buffer = e.buffer[:len(e.buffer)-1]
 			if e.buffer == "" {
 				e.clearLocked()
+			} else if e.tempEnglish {
+				e.tempEnglishLiteral = hasNonASCIILetter(e.buffer)
+				e.refreshCandidatesLocked()
 			} else {
 				// 删掉 '@' 时退出邮箱模式，删掉 '://' 或 '.' 且不再是网址形态时退出网址模式
 				if e.smartMode == "email" && !strings.Contains(e.buffer, "@") {
@@ -816,6 +831,40 @@ func (e *Engine) HandleKey(keyName string, ch rune, ctrl, alt, shift bool) Actio
 				e.selectedIndex = ps - 1
 			}
 			return Action{Handled: true, UpdateUI: true}
+		}
+
+		// 3-temp. 临时英文模式（中文模式下 Shift+大写字母触发）：
+		// 任意数字（0-9）与常见半角符号（含 @ - . , = ! # _ 等）直接追加进缓冲原样输出，
+		// 避免 0/符号错序插队、1-9 误吞数字、-.=, 误翻页以及标点误转全角；混合后锁定原样候选且不记录用户词频。
+		if e.tempEnglish && e.smartMode == "" {
+			if keyName == "Page_Down" {
+				if !e.tempEnglishLiteral {
+					ps := e.Config.PageSize
+					if (e.page+1)*ps < len(e.candidates) {
+						e.page++
+						e.selectedIndex = 0
+					}
+					return Action{Handled: true, UpdateUI: true}
+				}
+				return Action{Handled: true}
+			}
+			if keyName == "Page_Up" {
+				if !e.tempEnglishLiteral && e.page > 0 {
+					e.page--
+					e.selectedIndex = 0
+				}
+				return Action{Handled: true, UpdateUI: true}
+			}
+			if ch >= 0x21 && ch <= 0x7E {
+				if len(e.buffer) < 64 {
+					e.buffer += string(ch)
+					if !isASCIILetter(ch) {
+						e.tempEnglishLiteral = true
+					}
+					e.refreshCandidatesLocked()
+				}
+				return Action{Handled: true, UpdateUI: true}
+			}
 		}
 
 		// 3a. 触发智能邮箱模式：任意英文串后输入 '@'（如 zxc@ -> gmail.com / qq.com / 163.com）
@@ -1019,7 +1068,30 @@ func (e *Engine) HandleKey(keyName string, ch rune, ctrl, alt, shift bool) Actio
 	return Action{Handled: false}
 }
 
+func isASCIILetter(ch rune) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+}
+
+func hasNonASCIILetter(s string) bool {
+	for _, r := range s {
+		if !isASCIILetter(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) handleEnglishModeKeyLocked(keyName string, ch rune) Action {
+	// 默认英文直通模式：所有按键直达宿主程序（零缓冲、零弹窗、零吞键，适合 Passw0rd / 代码 / 密码等）。
+	if !e.Config.EnglishSmartCompletion {
+		if e.buffer != "" {
+			e.clearLocked()
+		}
+		if ch != 0 {
+			e.lastCommittedRune = ch
+		}
+		return Action{Handled: false}
+	}
 	if e.buffer == "" {
 		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
 			e.buffer = string(ch)
@@ -1077,8 +1149,13 @@ func (e *Engine) handleEnglishModeKeyLocked(keyName string, ch rune) Action {
 
 	case "Space":
 		if e.smartMode == "" && e.selectedIndex == 0 && len(e.candidates) > 0 && e.candidates[0].Text == e.buffer {
-			text := e.buffer + " "
-			e.lastCommittedRune = ' '
+			text := e.buffer
+			if hasNonASCIILetter(e.buffer) {
+				e.lastCommittedRune = rune(e.buffer[len(e.buffer)-1])
+			} else {
+				text += " "
+				e.lastCommittedRune = ' '
+			}
 			e.clearLocked()
 			return Action{Handled: true, CommitText: text, UpdateUI: true}
 		}
@@ -1179,14 +1256,12 @@ func (e *Engine) handleEnglishModeKeyLocked(keyName string, ch rune) Action {
 		return Action{Handled: true}
 	}
 
-	if ch >= '1' && ch <= '9' {
-		idx := int(ch - '1')
-		if idx < e.Config.PageSize {
-			if text, ok := e.selectCandidateLocked(idx); ok {
-				return Action{Handled: true, CommitText: text, UpdateUI: true}
-			}
+	if ch >= '0' && ch <= '9' {
+		if len(e.buffer) < 64 {
+			e.buffer += string(ch)
+			e.refreshCandidatesLocked()
 		}
-		return Action{Handled: true}
+		return Action{Handled: true, UpdateUI: true}
 	}
 
 	if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '-' || ch == '\'' {

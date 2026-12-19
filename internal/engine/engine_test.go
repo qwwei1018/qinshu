@@ -282,6 +282,7 @@ func TestSmartEmailAndURLRecognition(t *testing.T) {
 
 func TestEnglishModeSmartCompletionEmailAndURL(t *testing.T) {
 	eng, _ := setupTestEngine(t)
+	eng.Config.EnglishSmartCompletion = true
 	eng.SetInputMode(config.ModeMixed)
 	eng.ToggleLanguage()
 	if eng.Config.Language != config.LangEn {
@@ -350,6 +351,83 @@ func TestEnglishModeSmartCompletionEmailAndURL(t *testing.T) {
 	vs = eng.GetViewState()
 	if vs.SmartMode != "email" || vs.Buffer != "test@" || vs.PageCandidates[0].Text != "test@gmail.com" {
 		t.Fatalf("expected smart email for test@ in Zh mode, got %+v", vs)
+	}
+
+	// 7. 启用英文补全时，混合数字词（Passw0rd / Pass1word）也不再吞数字或加尾随空格
+	eng.ToggleLanguage()
+	typeSeq(eng, "Passw0rd")
+	vs = eng.GetViewState()
+	if vs.Buffer != "Passw0rd" || len(vs.PageCandidates) != 1 || vs.PageCandidates[0].Source != "literal" {
+		t.Fatalf("expected literal candidate for Passw0rd in smart En mode, got %+v", vs)
+	}
+	act = eng.HandleKey("Space", ' ', false, false, false)
+	if act.CommitText != "Passw0rd" {
+		t.Fatalf("expected exact 'Passw0rd' without trailing space, got %q", act.CommitText)
+	}
+
+	typeSeq(eng, "Pass1word")
+	act = eng.HandleKey("Space", ' ', false, false, false)
+	if act.CommitText != "Pass1word" {
+		t.Fatalf("expected exact 'Pass1word' without swallowing '1', got %q", act.CommitText)
+	}
+}
+
+func TestEnglishPassthroughDefaultAndTempEnglishMixedWords(t *testing.T) {
+	eng, _ := setupTestEngine(t)
+	eng.SetInputMode(config.ModeMixed)
+
+	// 1. 默认英文模式为纯直通（方案 A）：零缓冲、零拦截，盲打 Passw0rd / Pass123! / k8s
+	if eng.Config.EnglishSmartCompletion {
+		t.Fatalf("expected EnglishSmartCompletion to default to false")
+	}
+	eng.ToggleLanguage()
+	for _, r := range "Passw0rd! k8s v2.0" {
+		act := eng.HandleKey(strings.ToLower(string(r)), r, false, false, r >= 'A' && r <= 'Z')
+		if act.Handled {
+			t.Fatalf("expected default LangEn passthrough for %q, got %+v", string(r), act)
+		}
+	}
+	if eng.HasActiveBuffer() {
+		t.Fatalf("expected empty buffer in default LangEn passthrough mode")
+	}
+
+	// 2. 中文模式下 Shift+大写触发 tempEnglish：支持数字 0-9 与半角符号，不错序、不吞数字、不翻页、不记入用户词频
+	eng.ToggleLanguage()
+	cases := []string{
+		"Passw0rd",
+		"Pass1word",
+		"Pass@123!",
+		"My_Pass-2026.a,b=c#9",
+	}
+	for _, word := range cases {
+		eng.Clear()
+		out := typeSeq(eng, word)
+		if out != "" {
+			t.Fatalf("expected %q to stay buffered in tempEnglish without premature commit, got %q", word, out)
+		}
+		vs := eng.GetViewState()
+		if !vs.TempEnglish || vs.Buffer != word || len(vs.PageCandidates) != 1 || vs.PageCandidates[0].Source != "literal" {
+			t.Fatalf("expected literal tempEnglish buffer %q, got %+v", word, vs)
+		}
+		act := eng.HandleKey("Space", ' ', false, false, false)
+		if act.CommitText != word {
+			t.Fatalf("expected Space to commit %q verbatim, got %q", word, act.CommitText)
+		}
+		if b := eng.Dict.GetUserBonus("english", strings.ToLower(word), word); b != 0 {
+			t.Fatalf("expected password/literal %q not to be recorded in user dict, got bonus=%d", word, b)
+		}
+	}
+
+	// 3. 退格删掉混合字符后应恢复英文词典联想
+	eng.Clear()
+	typeSeq(eng, "Pass0")
+	if !eng.GetViewState().TempEnglish || len(eng.GetViewState().PageCandidates) != 1 {
+		t.Fatalf("expected literal state for Pass0, got %+v", eng.GetViewState())
+	}
+	eng.HandleKey("BackSpace", 0, false, false, false)
+	vs := eng.GetViewState()
+	if vs.Buffer != "Pass" || len(vs.PageCandidates) < 2 {
+		t.Fatalf("expected dict completions restored after deleting digit, got %+v", vs)
 	}
 }
 
